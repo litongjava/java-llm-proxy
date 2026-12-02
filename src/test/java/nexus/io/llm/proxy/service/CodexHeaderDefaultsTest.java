@@ -120,6 +120,21 @@ public class CodexHeaderDefaultsTest {
   }
 
   @Test
+  public void doesNotForwardDclIdentityHeadersButKeepsSession() {
+    Request request = build(provider("codex", "oauth"), request()
+        .header("x-dcl-session-id", "dcl-session")
+        .header("x-dcl-request-kind", "turn")
+        .header("x-dcl-turn-id", "turn-1")
+        .header("x-app", "cli"));
+    assertNull(request.header("x-dcl-session-id"));
+    assertNull(request.header("x-dcl-request-kind"));
+    assertNull(request.header("x-dcl-turn-id"));
+    assertNull(request.header("x-app"));
+    assertEquals("dcl-session", request.header("session-id"));
+    assertEquals("dcl-session", request.header("thread-id"));
+  }
+
+  @Test
   public void websocketHeadersDoNotAddDefaults() {
     Request.Builder builder = request();
     transport.headers(provider("codex", "oauth"), builder);

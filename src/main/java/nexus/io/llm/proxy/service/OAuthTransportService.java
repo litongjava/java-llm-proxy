@@ -157,6 +157,11 @@ public class OAuthTransportService {
     if (current.header("session-id") == null) { request.header("session-id", session); }
     if (current.header("thread-id") == null) { request.header("thread-id", session); }
     if (current.header("x-client-request-id") == null) { request.header("x-client-request-id", UUID.randomUUID().toString()); }
+    // dcl-specific headers only identify the client to this proxy; do not leak them to chatgpt.com.
+    request.removeHeader("x-dcl-session-id");
+    request.removeHeader("x-dcl-request-kind");
+    request.removeHeader("x-dcl-turn-id");
+    request.removeHeader("x-app");
   }
   private static String codexUserAgent() {
     String name = System.getProperty("os.name", "");
