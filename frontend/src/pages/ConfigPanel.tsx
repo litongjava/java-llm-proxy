@@ -25,7 +25,7 @@ import {
 import type { CoreConfigSettings, CoreApiKey, SoftwareSettings, CloseBehavior, CoreTlsSettings } from '../services/coreSettings';
 import { CoolingToggle } from '../components/settings/CoolingToggle';
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { open } from '../services/platform';
+import { isWebMode, open } from '../services/platform';
 import {
   AlertCircle,
   Search,
@@ -129,6 +129,7 @@ const ROUTING_OPTIONS = [
 ] as const;
 
 export function ConfigPanelPage() {
+  const webMode = isWebMode();
   const { t, locale } = useI18n();
   const { askConfirmation, confirmationDialog } = useConfirmation();
   const { status: coreStatus, publishStatus, refreshStatus } = useCoreRuntime();
@@ -251,13 +252,17 @@ export function ConfigPanelPage() {
     let disposed = false;
     let stop: (() => void) | null = null;
     void loadSettings();
-    void loadSoftwareSettings();
-    void loadTlsSettings();
+    if (!webMode) {
+      void loadSoftwareSettings();
+      void loadTlsSettings();
+    }
     void onConfigFilesChanged(() => {
       if (!disposed) {
         void loadSettings('preserve');
-        void loadSoftwareSettings('preserve');
-        void loadTlsSettings('preserve');
+        if (!webMode) {
+          void loadSoftwareSettings('preserve');
+          void loadTlsSettings('preserve');
+        }
       }
     }).then((unlisten) => {
       if (disposed) unlisten();
@@ -595,7 +600,7 @@ export function ConfigPanelPage() {
       });
       loggingDraftDirtyRef.current = false;
       applySettings(result, 'preserve');
-      if (commercialModeChanged && coreStatus?.running) {
+      if (!webMode && commercialModeChanged && coreStatus?.running) {
         const status = await restartCoreProcess();
         publishStatus(status);
         loggingFeedback.showNotice({ key: 'config.diagnostics.notice.savedAndRestarted' }, 'success');
@@ -771,8 +776,8 @@ export function ConfigPanelPage() {
     setBusyAction('network');
     try {
       const result = await saveNetworkEndpointSettingsCommand({
-        settings: networkDraftDirtyRef.current.proxyUrl || networkDraftDirtyRef.current.proxyOverride
-          ? { host, port, proxyUrl, proxyOverride: proxyOverrideDraft }
+        settings: webMode || networkDraftDirtyRef.current.proxyUrl || networkDraftDirtyRef.current.proxyOverride
+          ? { host, port, proxyUrl, proxyOverride: webMode ? true : proxyOverrideDraft }
           : { host, port },
       });
       clearDraftDirty('host');
@@ -782,7 +787,7 @@ export function ConfigPanelPage() {
       applySettings(result, 'preserve');
       setLoadError('');
 
-      if (networkChanged && coreStatus?.running) {
+      if (!webMode && networkChanged && coreStatus?.running) {
         try {
           const status = await restartCoreProcess();
           publishStatus(status);
@@ -1015,33 +1020,36 @@ export function ConfigPanelPage() {
     network: networkSettingsDirty, tls: tlsSettingsDirty, routing: sessionRoutingDirty,
     retry: retrySettingsDirty, logging: loggingSettingsDirty, software: softwareSettingsDirty,
   };
+  const visibleCategories = webMode
+    ? settingsCategories.filter((item) => item.id !== 'aliases' && item.id !== 'software')
+    : settingsCategories;
   const nativeEntries: SettingSearchEntry[] = [
     { category: 'general', target: 'config-native-keys', title: t('config.keys.title'), context: '', keywords: 'API key token 鉴权密钥 api-keys access' },
-    { category: 'general', target: 'config-native-management', title: t('config.webuiKey.title'), context: '', keywords: 'WebUI secret-key 密钥 管理接口 面板 密码 management security' },
+    ...(!webMode ? [{ category: 'general' as const, target: 'config-native-management', title: t('config.webuiKey.title'), context: '', keywords: 'WebUI secret-key 密钥 管理接口 面板 密码 management security' }] : []),
     { category: 'general', target: 'config-native-network', title: st('nativeNetwork'), context: '', keywords: [t('config.network.port'), t('config.network.listenHost'), t('config.network.proxyUrl'), t('config.network.systemProxy'), 'server host port proxy URL 8318 127.0.0.1 0.0.0.0 监听 地址 系统代理'].join(' ') },
-    { category: 'general', target: 'config-native-tls', title: t('config.tls.enable'), context: '', keywords: [t('config.tls.cert'), t('config.tls.key'), 'TLS HTTPS cert key certificate 证书 私钥 加密'].join(' ') },
+    ...(!webMode ? [{ category: 'general' as const, target: 'config-native-tls', title: t('config.tls.enable'), context: '', keywords: [t('config.tls.cert'), t('config.tls.key'), 'TLS HTTPS cert key certificate 证书 私钥 加密'].join(' ') }] : []),
     { category: 'routing', target: 'config-native-routing', title: st('nativeRouting'), context: '', keywords: [t('config.network.sessionAffinity'), t('config.network.sessionTtl'), t('config.routing.title'), 'session affinity ttl routing strategy round-robin 会话 粘性 加权 轮询'].join(' ') },
     { category: 'requests', target: 'config-native-retry', title: st('nativeRetry'), context: '', keywords: [t('config.network.enableCooling'), t('config.network.disableCooling'), t('config.network.requestRetry'), t('config.network.maxRetryCredentials'), t('config.network.maxRetryInterval'), t('config.network.streamingBootstrapRetries'), 'retry retries cooldown 重试 冷却 流式 失败 fallback'].join(' ') },
     { category: 'diagnostics', target: 'config-native-logging', title: t('config.diagnostics.title'), context: '', keywords: [t('config.diagnostics.debug.title'), t('config.diagnostics.commercial.title'), t('config.diagnostics.fileLogging.title'), t('config.diagnostics.usage.title'), t('config.diagnostics.maxSize.title'), t('config.diagnostics.errorFiles.title'), t('config.diagnostics.redisRetention.title'), 'debug commercial-mode logging logs usage statistics redis retention 日志 调试 商业模式 用量 统计 留存 文件 容量'].join(' ') },
-    { category: 'software', target: 'config-native-software', title: t('config.software.title'), context: '', keywords: [t('config.software.autostart'), t('config.software.startCoreOnLaunch'), t('config.software.silentStart'), t('config.software.closeBehavior'), t('config.software.defaultTerminal'), 'startup autostart silent tray close terminal 软件 自启动 启动 静默 托盘 关闭 终端'].join(' ') },
-    { category: 'aliases', target: 'config-native-aliases', title: t('app.nav.thinkingAliases'), context: '', keywords: 'thinking reasoning speed aliases effort 思考 推理 速度 别名 模型' },
+    ...(!webMode ? [{ category: 'software' as const, target: 'config-native-software', title: t('config.software.title'), context: '', keywords: [t('config.software.autostart'), t('config.software.startCoreOnLaunch'), t('config.software.silentStart'), t('config.software.closeBehavior'), t('config.software.defaultTerminal'), 'startup autostart silent tray close terminal 软件 自启动 启动 静默 托盘 关闭 终端'].join(' ') }] : []),
+    ...(!webMode ? [{ category: 'aliases' as const, target: 'config-native-aliases', title: t('app.nav.thinkingAliases'), context: '', keywords: 'thinking reasoning speed aliases effort 思考 推理 速度 别名 模型' }] : []),
     { category: 'requests', target: 'config-native-sensitive-words', title: t('config.sensitiveWords.title'), context: '', keywords: 'sensitive words filters antigravity devin 敏感词 内容 过滤' },
   ];
   const nativeCategoryDirty: Record<ConfigSubpage, boolean> = {
-    general: nativeDirty.management || networkSettingsDirty || tlsSettingsDirty,
+    general: (!webMode && (nativeDirty.management || tlsSettingsDirty)) || networkSettingsDirty,
     aliases: false,
     routing: sessionRoutingDirty,
     requests: sensitiveWordsDirty || retrySettingsDirty,
     diagnostics: loggingSettingsDirty,
     oauth: false,
-    software: softwareSettingsDirty,
+    software: !webMode && softwareSettingsDirty,
   };
   const categoryDirty = (id: ConfigSubpage) => nativeCategoryDirty[id]
     || settingsTemplateGroups[id].some(group => dirtyTemplateGroups.includes(group.id));
   const templateGroups = settingsTemplateGroups[activeSubpage];
   const searchEntries: SettingSearchEntry[] = [
     ...nativeEntries,
-    ...settingsCategories.flatMap(item => settingsTemplateGroups[item.id].flatMap(group => group.fields.map((field, index) => ({
+    ...visibleCategories.flatMap(item => settingsTemplateGroups[item.id].flatMap(group => group.fields.map((field, index) => ({
       category: item.id,
       target: `config-group-${group.id}`, field: `template-field-${group.id}-${index}`,
       title: templateText(field.label, locale), context: templateText(group.title, locale),
@@ -1061,7 +1069,7 @@ export function ConfigPanelPage() {
       <div className="config-settings-layout">
         <div className="config-settings-topnav">
           <Tabs ref={categoryNavigationRef} className="config-subpage-tabs secondary-page-tabs" aria-label={t('config.tabs.label')} value={activeSubpage} onChange={activateConfigSubpage}
-            items={settingsCategories.map(item => ({ value: item.id, id: `config-subpage-tab-${item.id}`, panelId: 'config-subpage-panel', label: <><span>{templateText(item.title, locale)}</span>{categoryDirty(item.id) ? <span className="config-nav-dirty" title={st('dirty')}><span className="sr-only">{st('dirty')}</span></span> : null}</> }))} />
+            items={visibleCategories.map(item => ({ value: item.id, id: `config-subpage-tab-${item.id}`, panelId: 'config-subpage-panel', label: <><span>{templateText(item.title, locale)}</span>{categoryDirty(item.id) ? <span className="config-nav-dirty" title={st('dirty')}><span className="sr-only">{st('dirty')}</span></span> : null}</> }))} />
           <div className="config-settings-search search-control" data-size="default"><Search size={18} aria-hidden="true" /><input ref={searchRef} type="search" aria-label={st('search')} placeholder={st('searchHint')} value={settingsSearch} onChange={event => setSettingsSearch(event.currentTarget.value)} onKeyDown={event => { if (event.key === 'Escape') setSettingsSearch(''); }} />{searching ? <button type="button" className="icon-button quiet tiny-button" aria-label={st('clearSearch')} onClick={() => { setSettingsSearch(''); searchRef.current?.focus(); }}><X size={16} /></button> : null}</div>
         </div>
         <div className="config-settings-content" id="config-subpage-panel" role="tabpanel" aria-labelledby={`config-subpage-tab-${activeSubpage}`}>
@@ -1164,7 +1172,7 @@ export function ConfigPanelPage() {
           </div>
           {!addDialogOpen && deleteIndex === null ? renderFeedback(keyFeedback) : null}
         </section>
-<section id="config-native-management" tabIndex={-1} hidden={searching || activeSubpage !== 'general'} className="panel surface-card config-management-panel">
+<section id="config-native-management" tabIndex={-1} hidden={webMode || searching || activeSubpage !== 'general'} className="panel surface-card config-management-panel">
           <div className="config-panel-heading">
             <div className="config-heading-title">
               <ShieldCheck size={18} aria-hidden="true" />
@@ -1298,7 +1306,7 @@ export function ConfigPanelPage() {
               pattern="[0-9]*"
               maxLength={5}
               value={portDraft}
-              disabled={controlsDisabled}
+              disabled={controlsDisabled || webMode}
               aria-invalid={Boolean(portError)}
               title={portError || t('config.network.portHint')}
               onChange={(event) => {
@@ -1325,7 +1333,7 @@ export function ConfigPanelPage() {
                   className={`config-network-input ${hostError ? 'error' : ''}`}
                   type="text"
                   value={hostDraft}
-                  disabled={controlsDisabled}
+                  disabled={controlsDisabled || webMode}
                   placeholder="127.0.0.1"
                   aria-invalid={Boolean(hostError)}
                   title={hostError || templateText(templateMessages.hostHint, locale)}
@@ -1353,20 +1361,22 @@ export function ConfigPanelPage() {
                     {t('config.network.proxyUrl')}
                   </label>
                   <SettingsHelp label={t('config.network.proxyUrl')}>{t('config.network.proxyHint')} {t('config.network.systemProxyHint')}</SettingsHelp>
-                  <label className="config-proxy-system-toggle" title={t('config.network.systemProxyHint')}>
-                    <span>{t('config.network.systemProxy')}</span>
-                    <Switch checked={!proxyOverrideDraft} disabled={controlsDisabled} onChange={(event) => {
-                          markDraftDirty('proxyOverride');
-                          setProxyOverrideDraft(!event.currentTarget.checked);
-                        }} />
-                  </label>
+                  {!webMode ? (
+                    <label className="config-proxy-system-toggle" title={t('config.network.systemProxyHint')}>
+                      <span>{t('config.network.systemProxy')}</span>
+                      <Switch checked={!proxyOverrideDraft} disabled={controlsDisabled} onChange={(event) => {
+                            markDraftDirty('proxyOverride');
+                            setProxyOverrideDraft(!event.currentTarget.checked);
+                          }} />
+                    </label>
+                  ) : null}
                 </div>
                 <input
                   id="config-network-proxy-url"
                   className="config-network-input"
                   type="text"
                   value={proxyUrlDraft}
-                  disabled={controlsDisabled || !proxyOverrideDraft}
+                  disabled={controlsDisabled || (!webMode && !proxyOverrideDraft)}
                   placeholder={t('config.network.proxyPlaceholder')}
                   onChange={(event) => {
                     markDraftDirty('proxyUrl');
@@ -1394,7 +1404,7 @@ export function ConfigPanelPage() {
                 {busyAction === 'network' ? t('common.saving') : t('common.save')}
               </button></div>
         </section>
-<section id="config-native-tls" tabIndex={-1} hidden={searching || activeSubpage !== 'general'}
+<section id="config-native-tls" tabIndex={-1} hidden={webMode || searching || activeSubpage !== 'general'}
             className="surface-card config-network-section"
             aria-labelledby="config-tls-section-title"
           >
@@ -1860,15 +1870,17 @@ export function ConfigPanelPage() {
               {loggingError || ' '}
             </span>
             <div className="config-diagnostics-actions"><span className="config-card-status" role="status">{loggingSettingsDirty ? st('dirty') : ''}</span>
-              <button
-                type="button"
-                className="secondary-button compact-button"
-                disabled={controlsDisabled}
-                onClick={() => void handleOpenCoreLogsDirectory()}
-              >
-                <FolderOpen size={16} aria-hidden="true" />
-                {t('config.diagnostics.openLogs')}
-              </button>
+              {!webMode ? (
+                <button
+                  type="button"
+                  className="secondary-button compact-button"
+                  disabled={controlsDisabled}
+                  onClick={() => void handleOpenCoreLogsDirectory()}
+                >
+                  <FolderOpen size={16} aria-hidden="true" />
+                  {t('config.diagnostics.openLogs')}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="primary-button compact-button"
@@ -1882,7 +1894,7 @@ export function ConfigPanelPage() {
             {renderFeedback(loggingFeedback)}
           </div>
         </section>
-<section id="config-native-software" tabIndex={-1} hidden={searching || activeSubpage !== 'software'} className="panel surface-card config-software-panel">
+<section id="config-native-software" tabIndex={-1} hidden={webMode || searching || activeSubpage !== 'software'} className="panel surface-card config-software-panel">
             <div className="config-panel-heading">
               <div className="config-heading-title">
                 <Settings2 size={18} aria-hidden="true" />
@@ -2012,7 +2024,7 @@ export function ConfigPanelPage() {
         </section>
           </div>
           <div id="config-template-panel" hidden={searching || templateGroups.length === 0}><TemplateConfigSection groups={allSettingsTemplateGroups} visibleGroups={templateGroups.map(group => group.id)} onDirtyGroupsChange={setDirtyTemplateGroups} /></div>
-          <div className="surface-card" id="config-native-aliases" tabIndex={-1} role="region" aria-label={t('app.nav.thinkingAliases')} hidden={searching || activeSubpage !== 'aliases'}>{aliasesVisited ? <ThinkingAliasesPage embedded /> : null}</div>
+          <div className="surface-card" id="config-native-aliases" tabIndex={-1} role="region" aria-label={t('app.nav.thinkingAliases')} hidden={webMode || searching || activeSubpage !== 'aliases'}>{!webMode && aliasesVisited ? <ThinkingAliasesPage embedded /> : null}</div>
           <div className="surface-card" id="config-native-sensitive-words" tabIndex={-1} role="region" aria-label={t('config.sensitiveWords.title')} hidden={searching || activeSubpage !== 'requests'}>{sensitiveWordsVisited ? <SensitiveWordsPage onDirtyChange={setSensitiveWordsDirty} /> : null}</div>
         </div>
       </div>

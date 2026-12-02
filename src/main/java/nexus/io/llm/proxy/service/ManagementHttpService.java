@@ -5,6 +5,7 @@ import java.net.Proxy;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import com.jfinal.kit.Kv;
 import nexus.io.chat.UniChatClient;
@@ -27,13 +28,21 @@ public class ManagementHttpService {
     OkHttpClient.Builder builder = new OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS)
         .callTimeout(timeoutSeconds, TimeUnit.SECONDS)
         .readTimeout(timeoutSeconds, TimeUnit.SECONDS).writeTimeout(timeoutSeconds, TimeUnit.SECONDS).followRedirects(false).retryOnConnectionFailure(false);
-    if (proxyUrl != null && !proxyUrl.isBlank() && !"direct".equals(proxyUrl) && !"none".equals(proxyUrl)) {
-      URI uri = URI.create(proxyUrl);
-      BusinessException.require(uri.getScheme() != null && uri.getHost() != null
-          && (uri.getScheme().equals("http") || uri.getScheme().equals("socks5") || uri.getScheme().equals("socks")),
+    String trimmed = proxyUrl == null ? "" : proxyUrl.trim();
+    if (!trimmed.isEmpty() && !"direct".equalsIgnoreCase(trimmed) && !"none".equalsIgnoreCase(trimmed)) {
+      URI uri = URI.create(trimmed);
+      String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+      BusinessException.require(uri.getHost() != null
+          && (scheme.equals("http") || scheme.equals("https") || scheme.equals("socks5")
+              || scheme.equals("socks5h") || scheme.equals("socks")),
           400, "INVALID_PROXY", "Proxy must be an HTTP or SOCKS URL");
-      Proxy.Type type = uri.getScheme().startsWith("socks") ? Proxy.Type.SOCKS : Proxy.Type.HTTP;
-      builder.proxy(new Proxy(type, new InetSocketAddress(uri.getHost(), uri.getPort() > 0 ? uri.getPort() : 8080)));
+      Proxy.Type type = scheme.startsWith("socks") ? Proxy.Type.SOCKS : Proxy.Type.HTTP;
+      int defaultPort = scheme.startsWith("socks") ? 1080 : ("https".equals(scheme) ? 443 : 8080);
+      int port = uri.getPort() > 0 ? uri.getPort() : defaultPort;
+      InetSocketAddress address = "socks5h".equals(scheme)
+          ? InetSocketAddress.createUnresolved(uri.getHost(), port)
+          : new InetSocketAddress(uri.getHost(), port);
+      builder.proxy(new Proxy(type, address));
       if (uri.getRawUserInfo() != null) {
         BusinessException.require(type == Proxy.Type.HTTP, 400, "PROXY_AUTH", "Authenticated SOCKS requires a configured system transport");
         String[] user = uri.getRawUserInfo().split(":", 2);

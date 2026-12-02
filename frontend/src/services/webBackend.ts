@@ -1,4 +1,5 @@
 import { getWebToken } from './webToken';
+import { normalizeProviderProxyUrl } from './providerProxy';
 
 type JsonObject = Record<string, unknown>;
 
@@ -86,7 +87,14 @@ async function getJson(path: string, query?: Record<string, unknown>, timeoutMs 
 
 let settingsPromise: Promise<JsonObject> | null = null;
 
-function loadSettings(): Promise<JsonObject> {
+function invalidateSettingsCache(): void {
+  settingsPromise = null;
+}
+
+function loadSettings(force = false): Promise<JsonObject> {
+  if (force) {
+    settingsPromise = null;
+  }
   if (!settingsPromise) {
     settingsPromise = getJson('/api/webui/settings').then(asRecord).catch((error) => {
       settingsPromise = null;
@@ -94,6 +102,232 @@ function loadSettings(): Promise<JsonObject> {
     });
   }
   return settingsPromise;
+}
+
+const CORE_CONFIG_NUMERIC_FIELDS = [
+  'port', 'logsMaxTotalSizeMb', 'errorLogsMaxFiles', 'redisUsageQueueRetentionSeconds',
+  'requestRetry', 'maxRetryCredentials', 'maxRetryInterval', 'streamingBootstrapRetries',
+] as const;
+
+async function getCoreConfigSettings(force = true): Promise<JsonObject> {
+  const settings = await loadSettings(force);
+  return numericFields(settings.core, CORE_CONFIG_NUMERIC_FIELDS);
+}
+
+async function mutateConfig(node: string, operation: 'PUT' | 'PATCH' | 'DELETE', value: unknown): Promise<void> {
+  const normalized = node.replace(/^\/+/, '');
+  const path = normalized ? `/v8/management/config/${normalized}` : '/v8/management/config';
+  const response = await fetchResponse(path, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ operation, value }),
+  });
+  await readJsonResponse(response);
+  invalidateSettingsCache();
+}
+
+async function getExtendedCoreConfig(): Promise<JsonObject> {
+  return asRecord(await getJson('/v8/management/config'));
+}
+
+function sameConfigValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((item, index) => sameConfigValue(item, right[index]));
+  }
+  if (isRecord(left) && isRecord(right)) {
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length
+      && keys.every((key) => Object.prototype.hasOwnProperty.call(right, key) && sameConfigValue(left[key], right[key]));
+  }
+  return false;
+}
+
+function readConfigPath(config: unknown, path: readonly string[]): { exists: boolean; value: unknown } {
+  let cursor = config;
+  for (const segment of path) {
+    if (!isRecord(cursor) || !Object.prototype.hasOwnProperty.call(cursor, segment)) {
+      return { exists: false, value: null };
+    }
+    cursor = cursor[segment];
+  }
+  return { exists: true, value: cursor };
+}
+
+type ExtendedConfigChange = {
+  path: string[];
+  value: unknown;
+  remove: boolean;
+  expected: unknown;
+  expectedExists: boolean;
+};
+
+async function saveExtendedCoreConfig(args: JsonObject): Promise<{ config: JsonObject; restartRequired: boolean }> {
+  const rawChanges = Array.isArray(args.changes) ? args.changes : [];
+  const changes: ExtendedConfigChange[] = rawChanges.map((entry) => {
+    const item = asRecord(entry);
+    const path = Array.isArray(item.path) ? item.path.map(textOf).filter(Boolean) : [];
+    if (!path.length || path.some((segment) => ['__proto__', 'prototype', 'constructor'].includes(segment))) {
+      throw new Error('Invalid configuration path');
+    }
+    return {
+      path,
+      value: item.value,
+      remove: item.remove === true,
+      expected: item.expected ?? null,
+      expectedExists: item.expectedExists === true,
+    };
+  });
+  const current = await getExtendedCoreConfig();
+  for (const change of changes) {
+    const actual = readConfigPath(current, change.path);
+    if (actual.exists !== change.expectedExists || (actual.exists && !sameConfigValue(actual.value, change.expected))) {
+      throw new Error('Configuration changed on disk. Reload and try again.');
+    }
+  }
+  const next = structuredClone(current);
+  for (const change of changes) {
+    let cursor = next;
+    let skip = false;
+    for (const segment of change.path.slice(0, -1)) {
+      const child = cursor[segment];
+      if (!isRecord(child)) {
+        if (change.remove) {
+          skip = true;
+          break;
+        }
+        cursor[segment] = {};
+      }
+      cursor = cursor[segment] as JsonObject;
+    }
+    if (skip) continue;
+    const key = change.path[change.path.length - 1];
+    if (change.remove) delete cursor[key];
+    else cursor[key] = structuredClone(change.value);
+  }
+  await mutateConfig('', 'PUT', next);
+  return { config: next, restartRequired: false };
+}
+
+async function saveNetworkEndpointSettings(args: JsonObject): Promise<JsonObject> {
+  const settings = asRecord(args.settings);
+  if ('proxyUrl' in settings || 'proxyOverride' in settings) {
+    let proxyUrl: string;
+    try {
+      proxyUrl = normalizeProviderProxyUrl(textOf(settings.proxyUrl));
+    } catch {
+      throw new Error('Invalid proxy URL. Use http://, https://, socks5://, socks5h://, direct, none, or leave empty.');
+    }
+    await mutateConfig('requests/proxy-url', 'PUT', proxyUrl);
+    await mutateConfig('proxy-url', 'DELETE', null);
+  }
+  return getCoreConfigSettings(true);
+}
+
+async function setCoreRoutingStrategy(args: JsonObject): Promise<JsonObject> {
+  const strategy = textOf(args.strategy).trim();
+  if (!['round-robin', 'weighted-round-robin', 'fill-first'].includes(strategy)) {
+    throw new Error('Invalid routing strategy');
+  }
+  await mutateConfig('routing/strategy', 'PUT', strategy);
+  return getCoreConfigSettings(true);
+}
+
+async function saveSessionRoutingSettings(args: JsonObject): Promise<JsonObject> {
+  const settings = asRecord(args.settings);
+  await mutateConfig('routing/session-affinity', 'PUT', Boolean(settings.routingSessionAffinity));
+  await mutateConfig('routing/session-affinity-ttl', 'PUT', textOf(settings.routingSessionAffinityTtl).trim());
+  return getCoreConfigSettings(true);
+}
+
+async function saveRetrySettings(args: JsonObject): Promise<JsonObject> {
+  const settings = asRecord(args.settings);
+  await mutateConfig('routing/cooldown/disable-cooling', 'PUT', Boolean(settings.disableCooling));
+  await mutateConfig('routing/retry/request-retry', 'PUT', Number(settings.requestRetry ?? 3));
+  await mutateConfig('routing/retry/max-retry-credentials', 'PUT', Number(settings.maxRetryCredentials ?? 0));
+  await mutateConfig('routing/retry/max-retry-interval', 'PUT', Number(settings.maxRetryInterval ?? 30));
+  await mutateConfig('requests/streaming/bootstrap-retries', 'PUT', Number(settings.streamingBootstrapRetries ?? 0));
+  return getCoreConfigSettings(true);
+}
+
+async function saveCoreLoggingSettings(args: JsonObject): Promise<JsonObject> {
+  const settings = asRecord(args.settings);
+  await mutateConfig('observability/logs/debug', 'PUT', Boolean(settings.debug));
+  await mutateConfig('server/commercial-mode', 'PUT', Boolean(settings.commercialMode));
+  await mutateConfig('observability/logs/logging-to-file', 'PUT', Boolean(settings.loggingToFile));
+  await mutateConfig('observability/logs/logs-max-total-size-mb', 'PUT', Number(settings.logsMaxTotalSizeMb ?? 0));
+  await mutateConfig('observability/logs/error-logs-max-files', 'PUT', Number(settings.errorLogsMaxFiles ?? 10));
+  await mutateConfig('observability/usage/usage-statistics-enabled', 'PUT', Boolean(settings.usageStatisticsEnabled));
+  await mutateConfig('observability/usage/redis-usage-queue-retention-seconds', 'PUT', Number(settings.redisUsageQueueRetentionSeconds ?? 60));
+  return getCoreConfigSettings(true);
+}
+
+function normalizeSensitiveWordList(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(textOf).map((word) => word.trim()).filter(Boolean) : [];
+}
+
+async function getCoreSensitiveWordsSettings(): Promise<{ antigravitySensitiveWords: string[]; devinSensitiveWords: string[] }> {
+  const config = await getExtendedCoreConfig();
+  const antigravity = readConfigPath(config, ['oauth', 'providers', 'antigravity', 'sensitive-words']);
+  const legacyAntigravity = readConfigPath(config, ['antigravity', 'sensitive-words']);
+  const devin = readConfigPath(config, ['oauth', 'providers', 'devin', 'sensitive-words']);
+  const legacyDevin = readConfigPath(config, ['devin', 'sensitive-words']);
+  return {
+    antigravitySensitiveWords: normalizeSensitiveWordList(antigravity.exists ? antigravity.value : legacyAntigravity.value),
+    devinSensitiveWords: normalizeSensitiveWordList(devin.exists ? devin.value : legacyDevin.value),
+  };
+}
+
+async function saveCoreSensitiveWordsSettings(args: JsonObject): Promise<{ antigravitySensitiveWords: string[]; devinSensitiveWords: string[] }> {
+  const settings = asRecord(args.settings);
+  const antigravitySensitiveWords = normalizeSensitiveWordList(settings.antigravitySensitiveWords);
+  const devinSensitiveWords = normalizeSensitiveWordList(settings.devinSensitiveWords);
+  await mutateConfig('oauth/providers/antigravity/sensitive-words', 'PUT', antigravitySensitiveWords);
+  await mutateConfig('oauth/providers/devin/sensitive-words', 'PUT', devinSensitiveWords);
+  return { antigravitySensitiveWords, devinSensitiveWords };
+}
+
+async function currentApiKeys(): Promise<string[]> {
+  const core = await getCoreConfigSettings(true);
+  const entries = Array.isArray(core.apiKeys) ? core.apiKeys : [];
+  return entries.map((entry) => textOf(asRecord(entry).apiKey).trim()).filter(Boolean);
+}
+
+async function addCoreApiKey(args: JsonObject): Promise<JsonObject> {
+  const apiKey = textOf(args.apiKey).trim();
+  if (!apiKey) throw new Error('Authentication key cannot be empty');
+  const keys = await currentApiKeys();
+  if (keys.includes(apiKey)) throw new Error('This authentication key already exists');
+  await mutateConfig('access/api-keys', 'PUT', [...keys, apiKey]);
+  return getCoreConfigSettings(true);
+}
+
+async function updateCoreApiKey(args: JsonObject): Promise<JsonObject> {
+  const originalApiKey = textOf(args.originalApiKey).trim();
+  const apiKey = textOf(args.apiKey).trim();
+  if (!originalApiKey || !apiKey) throw new Error('Authentication key cannot be empty');
+  const keys = await currentApiKeys();
+  const index = keys.indexOf(originalApiKey);
+  if (index < 0) throw new Error('The authentication key to edit does not exist. Refresh and try again');
+  if (apiKey !== originalApiKey && keys.includes(apiKey)) {
+    throw new Error('This authentication key already exists');
+  }
+  const next = [...keys];
+  next[index] = apiKey;
+  await mutateConfig('access/api-keys', 'PUT', next);
+  return getCoreConfigSettings(true);
+}
+
+async function deleteCoreApiKey(args: JsonObject): Promise<JsonObject> {
+  const apiKey = textOf(args.apiKey).trim();
+  if (!apiKey) throw new Error('Authentication key cannot be empty');
+  const keys = await currentApiKeys();
+  const index = keys.indexOf(apiKey);
+  if (index < 0) throw new Error('The authentication key to delete does not exist. Refresh and try again');
+  const next = [...keys];
+  next.splice(index, 1);
+  await mutateConfig('access/api-keys', 'PUT', next);
+  return getCoreConfigSettings(true);
 }
 
 const coreStatus = {
@@ -388,9 +622,33 @@ export async function webInvoke<T>(command: string, args: JsonObject = {}): Prom
     case 'get_gui_settings':
       return asRecord((await loadSettings()).gui) as T;
     case 'get_core_config_settings':
-      return asRecord((await loadSettings()).core) as T;
+      return await getCoreConfigSettings(true) as T;
     case 'get_core_tls_settings':
       return asRecord((await loadSettings()).tls) as T;
+    case 'save_network_endpoint_settings':
+      return await saveNetworkEndpointSettings(args) as T;
+    case 'set_core_routing_strategy':
+      return await setCoreRoutingStrategy(args) as T;
+    case 'save_session_routing_settings':
+      return await saveSessionRoutingSettings(args) as T;
+    case 'save_retry_settings':
+      return await saveRetrySettings(args) as T;
+    case 'save_core_logging_settings':
+      return await saveCoreLoggingSettings(args) as T;
+    case 'add_core_api_key':
+      return await addCoreApiKey(args) as T;
+    case 'update_core_api_key':
+      return await updateCoreApiKey(args) as T;
+    case 'delete_core_api_key':
+      return await deleteCoreApiKey(args) as T;
+    case 'get_core_sensitive_words_settings':
+      return await getCoreSensitiveWordsSettings() as T;
+    case 'save_core_sensitive_words_settings':
+      return await saveCoreSensitiveWordsSettings(args) as T;
+    case 'get_extended_core_config':
+      return await getExtendedCoreConfig() as T;
+    case 'save_extended_core_config':
+      return await saveExtendedCoreConfig(args) as T;
     case 'get_core_models':
       return await getJson('/api/webui/models') as T;
     case 'get_usage_collector_status':
