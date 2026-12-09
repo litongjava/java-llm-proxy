@@ -11,6 +11,11 @@ public class DesktopConfigGetHandler {
   public HttpResponse handle(HttpRequest request) {
     String node = request.getRequestURI().substring("/v8/management/config".length()).replaceFirst("^/", "");
     Object data = Aop.get(DesktopConfigService.class).get(node);
-    return TioRequestContext.getResponse().respond(RespBodyVo.ok(data));
+    HttpResponse response = TioRequestContext.getResponse();
+    if (data == null) {
+      response.setStatus(404);
+      return response.respond(RespBodyVo.fail(404, "not_found"));
+    }
+    return response.respond(RespBodyVo.ok(data));
   }
 }

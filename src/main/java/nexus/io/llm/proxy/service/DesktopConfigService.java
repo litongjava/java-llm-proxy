@@ -88,7 +88,9 @@ public class DesktopConfigService {
     if (!node.isEmpty()) {
       for (String key : node.split("/")) {
         current = object(current).get(key);
-        BusinessException.require(current != null, 404, "NOT_FOUND", "not_found");
+        if (current == null) {
+          return null;
+        }
       }
     }
     return copy(current);

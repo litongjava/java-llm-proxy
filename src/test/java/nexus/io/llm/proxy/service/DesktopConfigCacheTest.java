@@ -56,6 +56,16 @@ public class DesktopConfigCacheTest {
     assertNotNull(service.section("tool-model-aliases", "codex"));
   }
 
+  @Test public void distinguishesMissingProviderConfigFromEmptyGroups() throws Exception {
+    Files.writeString(file, "{}\n");
+    assertNull(service.get("api-keys"));
+    assertNull(service.get("api-keys/codex"));
+
+    Files.writeString(file, "api-keys: {codex: []}\n");
+    assertEquals(List.of(), service.get("api-keys/codex"));
+    assertNull(service.get("api-keys/gemini"));
+  }
+
   @Test public void reloadsExternalEditsAndPreservedMetadata() throws Exception {
     Files.writeString(file, "routing: {strategy: first}\n");
     assertEquals("first", ((Kv) service.section("routing")).getStr("strategy"));
