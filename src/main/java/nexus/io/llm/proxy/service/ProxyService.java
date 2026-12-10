@@ -22,6 +22,8 @@ import nexus.io.tio.core.ChannelContext;
 import nexus.io.tio.http.common.HttpRequest;
 import nexus.io.tio.http.common.HttpResponse;
 import nexus.io.tio.http.server.util.SseEmitter;
+import nexus.io.tio.http.common.encoder.ChunkEncoder;
+import nexus.io.http.common.sse.ChunkedPacket;
 import nexus.io.tio.utils.environment.EnvUtils;
 import nexus.io.tio.utils.json.JsonUtils;
 import nexus.io.tio.utils.snowflake.SnowflakeIdUtils;
@@ -533,6 +535,7 @@ public class ProxyService {
     List<byte[]> history = new ArrayList<>();
     long index = 0;
     int historyBytes = 0;
+    boolean completed = false;
     try (upstream; InputStream input = upstream.body().byteStream()) {
       hooks.streamChunk(streamHooks, new byte[0], -1, record, headers, originalBody, upstreamBody, history);
       for (String name : upstream.headers().names()) {
@@ -582,6 +585,7 @@ public class ProxyService {
           throw new DownstreamDisconnectedException();
         }
       }
+      completed = true;
     } catch (DownstreamDisconnectedException cancelled) {
       record.error = "Client disconnected";
       record.status = 499;
@@ -594,8 +598,26 @@ public class ProxyService {
     } finally {
       record.responseBody = settings.captureBodies ? capture.utf8() : null;
       finish(record, provider, settings);
-      closeStream(downstream);
+      // A complete response ends its chunked body and leaves the connection
+      // open for the client's next request. Closing it without a
+      // "Connection: close" header made the client reuse a dead connection
+      // and fail that request. An interrupted stream still closes, so the
+      // client sees it as incomplete.
+      if (completed && keepAlive(response)) {
+        endStream(downstream);
+      } else {
+        closeStream(downstream);
+      }
     }
+  }
+
+  static boolean keepAlive(HttpResponse response) {
+    HttpRequest request = response.getHttpRequest();
+    return request == null || request.isKeepConnection();
+  }
+
+  void endStream(ChannelContext downstream) {
+    Tio.bSend(downstream, new ChunkedPacket(ChunkEncoder.encodeChunk(new byte[0])));
   }
 
   private static class DownstreamDisconnectedException extends IOException {

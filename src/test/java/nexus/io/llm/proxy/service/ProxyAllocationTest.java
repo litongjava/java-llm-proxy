@@ -93,11 +93,12 @@ public class ProxyAllocationTest extends TestCase {
       record.protocol = "responses";
       record.requestBody = "saved request";
       record.status = 200;
-      boolean[] completed = { false, false };
+      boolean[] completed = { false, false, false };
       ProxyService proxy = new ProxyService() {
         @Override boolean sendStreamHeaders(ChannelContext downstream, HttpResponse response) { return true; }
         @Override boolean sendStreamChunk(ChannelContext downstream, byte[] chunk) { sent.writeBytes(chunk); return true; }
-        @Override void closeStream(ChannelContext downstream) { completed[1] = true; }
+        @Override void endStream(ChannelContext downstream) { completed[1] = true; }
+        @Override void closeStream(ChannelContext downstream) { completed[2] = true; }
         @Override void finish(RequestRecord saved, Provider provider, ProxySettings settings) {
           assertSame(record, saved);
           assertEquals("saved request", saved.requestBody);
@@ -115,16 +116,20 @@ public class ProxyAllocationTest extends TestCase {
       assertNull(record.error);
       assertFalse(record.responseTruncated);
       assertTrue(completed[0]);
+      // A complete stream ends its body and keeps the connection for reuse.
       assertTrue(completed[1]);
+      assertFalse(completed[2]);
     }
   }
   public void testClientDisconnectIsNotUpstreamFailure() throws Exception {
     RequestRecord record = new RequestRecord();
     record.status = 200;
+    boolean[] closed = { false, false };
     ProxyService proxy = new ProxyService() {
       @Override boolean sendStreamHeaders(ChannelContext downstream, HttpResponse response) { return true; }
       @Override boolean sendStreamChunk(ChannelContext downstream, byte[] chunk) { return false; }
-      @Override void closeStream(ChannelContext downstream) { }
+      @Override void endStream(ChannelContext downstream) { closed[1] = true; }
+      @Override void closeStream(ChannelContext downstream) { closed[0] = true; }
       @Override void finish(RequestRecord saved, Provider provider, ProxySettings settings) { }
     };
     Response upstream = new Response.Builder().request(new Request.Builder().url("http://localhost/test").build())
@@ -133,5 +138,8 @@ public class ProxyAllocationTest extends TestCase {
     proxy.stream(null, null, new HttpResponse(), upstream, record, new Provider(), new ProxySettings(), 4096, null, hooks.streamHooks());
     assertEquals(499, record.status);
     assertEquals("Client disconnected", record.error);
+    // An interrupted stream still closes the connection.
+    assertTrue(closed[0]);
+    assertFalse(closed[1]);
   }
 }
