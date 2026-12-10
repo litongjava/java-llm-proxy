@@ -16,18 +16,22 @@ import nexus.io.llm.proxy.validation.ManagementParameterValidator;
 import nexus.io.model.exception.BusinessException;
 import nexus.io.tio.utils.environment.EnvUtils;
 import nexus.io.tio.utils.json.JsonUtils;
+import okhttp3.Authenticator;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okhttp3.Route;
 import okhttp3.Credentials;
 
 public class ManagementHttpService {
+  private final OkHttpClient baseClient = new OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS)
+      .followRedirects(false).retryOnConnectionFailure(false).build();
+
   public OkHttpClient client(String proxyUrl, int timeoutSeconds) {
-    OkHttpClient.Builder builder = new OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(timeoutSeconds, TimeUnit.SECONDS)
-        .readTimeout(timeoutSeconds, TimeUnit.SECONDS).writeTimeout(timeoutSeconds, TimeUnit.SECONDS).followRedirects(false).retryOnConnectionFailure(false);
+    OkHttpClient.Builder builder = baseClient.newBuilder().callTimeout(timeoutSeconds, TimeUnit.SECONDS)
+        .readTimeout(timeoutSeconds, TimeUnit.SECONDS).writeTimeout(timeoutSeconds, TimeUnit.SECONDS);
     String trimmed = proxyUrl == null ? "" : proxyUrl.trim();
     if (!trimmed.isEmpty() && !"direct".equalsIgnoreCase(trimmed) && !"none".equalsIgnoreCase(trimmed)) {
       URI uri = URI.create(trimmed);
@@ -48,13 +52,22 @@ public class ManagementHttpService {
         String[] user = uri.getRawUserInfo().split(":", 2);
         String authorization = Credentials.basic(URLDecoder.decode(user[0], StandardCharsets.UTF_8),
             user.length > 1 ? URLDecoder.decode(user[1], StandardCharsets.UTF_8) : "");
-        builder.proxyAuthenticator((route, response) -> response.request().header("Proxy-Authorization") == null
-            ? response.request().newBuilder().header("Proxy-Authorization", authorization).build() : null);
+        builder.proxyAuthenticator(new BasicProxyAuthenticator(authorization));
       }
     } else {
       builder.proxy(Proxy.NO_PROXY);
     }
     return builder.build();
+  }
+
+  // OkHttp compares proxy authenticators when deciding whether a pooled connection is eligible.
+  private record BasicProxyAuthenticator(String authorization) implements Authenticator {
+    @Override public Request authenticate(Route route, Response response) {
+      return response.request().header("Proxy-Authorization") == null
+          ? response.request().newBuilder().header("Proxy-Authorization", authorization).build() : null;
+    }
+
+    @Override public String toString() { return "BasicProxyAuthenticator"; }
   }
 
   public ManagementApiResponse call(ManagementApiCall input) throws Exception {
