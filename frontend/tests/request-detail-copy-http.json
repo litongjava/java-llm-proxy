@@ -1,0 +1,11 @@
+[
+  {"wait_for_function":{"expression":"() => location.pathname.endsWith('/tests/fixtures/request-detail.html') && !isSecureContext && !navigator.clipboard && document.querySelector('#proxy-section-request-body pre')?.textContent.length === 10000","timeoutSeconds":5}},
+  {"execute_js":{"body":"async () => { window.expectedBody = (await window.__TAURI_INTERNALS__.invoke('get_proxy_request_detail', {})).requestBody; window.addEventListener('copy', event => { window.copiedFullBody = event.clipboardData.getData('text/plain') === window.expectedBody; }, {once: true}); }"}},
+  {"click_element_by_selector":{"selector":"#proxy-section-request-body .proxy-request-section-heading button","mode":"mouse"}},
+  {"wait_for_function":{"expression":"() => window.copiedFullBody && document.querySelector('[role=status]')?.textContent === 'Copied'","timeoutSeconds":3}},
+  {"execute_js":{"body":"document.execCommand = () => false;"}},
+  {"click_element_by_selector":{"selector":"#proxy-section-request-body .proxy-request-section-heading button","mode":"mouse"}},
+  {"wait_for_function":{"expression":"() => { const field = document.querySelector('#proxy-manual-copy'); return field && field === document.activeElement && field.value === window.expectedBody && field.selectionStart === 0 && field.selectionEnd === field.value.length && !document.querySelector('[role=status]'); }","timeoutSeconds":3}},
+  {"execute_js":{"body":"delete document.execCommand"}},
+  {"get_browser_state":{"maxElements":5}}
+]

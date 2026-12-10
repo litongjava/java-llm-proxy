@@ -2,6 +2,7 @@ import { javaProxyText } from '../i18n/javaProxy';
 import { Notice } from './Notice';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
+import { copyText } from '../services/clipboard';
 import { invoke } from '../services/native';
 import { Copy, X } from 'lucide-react';
 import { Dialog } from './Dialog';
@@ -110,7 +111,8 @@ export function RequestDetailDialog({ requestId, onClose }: { requestId: string;
   const [formatting, setFormatting] = useState(false);
   const [prettyJson, setPrettyJson] = useState(false);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [copyResult, setCopyResult] = useState<'copied' | { manualText: string } | null>(null);
+  const manualCopyRef = useRef<HTMLTextAreaElement>(null);
   const [activeSection, setActiveSection] = useState('request-headers');
   const sectionsRef = useRef<HTMLDivElement>(null);
   const currentRequest = useRef(requestId);
@@ -136,13 +138,14 @@ export function RequestDetailDialog({ requestId, onClose }: { requestId: string;
   }
 
   useEffect(() => { if (formatted) navigate('formatted-prompt'); }, [formatted]);
+  useEffect(() => { manualCopyRef.current?.select(); }, [copyResult]);
 
   useEffect(() => {
     let active = true;
     setDetail(null);
     setFormatted(null);
     setPrettyJson(false);
-    setNotice('');
+    setCopyResult(null);
     setActiveSection('request-headers');
     setError('');
     invoke<RequestDetail>('get_proxy_request_detail', { requestId, format: false })
@@ -164,10 +167,8 @@ export function RequestDetailDialog({ requestId, onClose }: { requestId: string;
   }
 
   async function copy(text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setNotice(label('Copied', '已复制'));
-    } catch (reason) { setError(String(reason)); }
+    const copied = await copyText(text);
+    if (currentRequest.current === requestId) setCopyResult(copied ? 'copied' : { manualText: text });
   }
 
   const sections = useMemo<DetailSection[]>(() => {
@@ -211,7 +212,11 @@ export function RequestDetailDialog({ requestId, onClose }: { requestId: string;
         </div>)}
       </div>}
       {error && <Notice tone="error" variant="text">{error}</Notice>}
-      {notice && <Notice tone="info" variant="text">{notice}</Notice>}
+      {copyResult === 'copied' && <Notice tone="info" variant="text">{label('Copied', '已复制')}</Notice>}
+      {copyResult && copyResult !== 'copied' && <>
+        <label htmlFor="proxy-manual-copy">{label('Automatic copy was blocked. Press Ctrl+C or ⌘C to copy the selected text.', '浏览器阻止了自动复制。按 Ctrl+C 或 ⌘C 复制选中的内容。')}</label>
+        <textarea id="proxy-manual-copy" ref={manualCopyRef} readOnly wrap="off" value={copyResult.manualText} />
+      </>}
       {!detail && !error && <p>{label('Loading…', '加载中…')}</p>}
       {detail && (detail.requestTruncated || detail.responseTruncated) && <p>{label('Captured body reached the configured size limit.', '捕获内容已达到配置的大小上限。')}</p>}
       <div className="proxy-request-content">
