@@ -14,10 +14,17 @@ import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.model.exception.BusinessException;
 import nexus.io.tio.utils.environment.EnvUtils;
 import nexus.io.tio.utils.json.JsonUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class LogService {
+  private static final Logger LOG = LoggerFactory.getLogger(LogService.class);
+
   private Path directory() throws Exception {
-    Path path = Path.of(EnvUtils.get("proxy.logs-dir", "logs")).toAbsolutePath().normalize();
+    String configured = EnvUtils.get("proxy.logs-dir");
+    Path path = configured == null || configured.isBlank()
+        ? Path.of(EnvUtils.get("proxy.data-dir", "data"), "logs") : Path.of(configured);
+    path = path.toAbsolutePath().normalize();
     Files.createDirectories(path);
     return path.toRealPath();
   }
@@ -97,7 +104,7 @@ public class LogService {
         Files.deleteIfExists(errors.get(i));
       }
     } catch (Exception error) {
-      throw new IllegalStateException("Cannot persist request error log", error);
+      LOG.warn("Cannot persist error log for request {}: {}", record.id, error.getClass().getSimpleName());
     }
   }
 }
