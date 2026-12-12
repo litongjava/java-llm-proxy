@@ -183,6 +183,11 @@ def probe(name, body, ws=None):
 
 def run(name):
     case, _, pos = name.partition(':')
+    # Reserve the full exchange up front, counting upgrades even if the first turn fails.
+    ledger = [json.loads(path.read_text()) for path in LOG.glob('*.json')]
+    spent = len(ledger) + sum(item['case'].endswith((':ws', ':toolws')) for item in ledger)
+    if spent + (3 if pos in ('ws', 'toolws') else 1) > 60:
+        raise SystemExit('Budget exhausted')
     body, question = request(case, pos)
     if pos not in ('ws', 'toolws'):
         probe(name, body)
