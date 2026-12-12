@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- LogService attaches this after EnvUtils resolves the CLI, environment and properties. -->
+<configuration>
+  <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+    <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+      <pattern>${CONSOLE_LOG_PATTERN}</pattern>
+    </encoder>
+    <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+      <fileNamePattern>${LOG_HOME}/log.%d{yyyyMMddHH}.%i.log</fileNamePattern>
+      <maxHistory>180</maxHistory>
+      <maxFileSize>100MB</maxFileSize>
+    </rollingPolicy>
+  </appender>
+  <root level="info">
+    <appender-ref ref="FILE" />
+  </root>
+</configuration>

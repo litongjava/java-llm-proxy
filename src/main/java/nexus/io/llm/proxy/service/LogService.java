@@ -9,6 +9,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
+import ch.qos.logback.classic.LoggerContext;
+import ch.qos.logback.classic.joran.JoranConfigurator;
 import com.jfinal.kit.Kv;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.model.exception.BusinessException;
@@ -20,7 +22,21 @@ import org.slf4j.LoggerFactory;
 public class LogService {
   private static final Logger LOG = LoggerFactory.getLogger(LogService.class);
 
-  private Path directory() throws Exception {
+  public static void configureFileLogging() {
+    if (System.getProperty("logback.configurationFile") != null
+        || !(LoggerFactory.getILoggerFactory() instanceof LoggerContext context)) { return; }
+    if (context.getLogger(Logger.ROOT_LOGGER_NAME).getAppender("FILE") != null) { return; }
+    try {
+      context.putProperty("LOG_HOME", directory().toString());
+      JoranConfigurator configurator = new JoranConfigurator();
+      configurator.setContext(context);
+      configurator.doConfigure(LogService.class.getResource("/logback-file.xml"));
+    } catch (Exception error) {
+      LOG.warn("Cannot start file logging; continuing with console output ({})", error.getClass().getSimpleName());
+    }
+  }
+
+  private static Path directory() throws Exception {
     String configured = EnvUtils.get("proxy.logs-dir");
     Path path = configured == null || configured.isBlank()
         ? Path.of(EnvUtils.get("proxy.data-dir", "data"), "logs") : Path.of(configured);
