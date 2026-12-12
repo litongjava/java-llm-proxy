@@ -28,7 +28,15 @@ public class ProtocolConversionService {
     canonical.set("model", model).set("stream", stream);
     String effort = ReasoningEffortService.extract(body);
     if (effort != null) { canonical.set("reasoning_effort", effort); }
-    if ("openai".equals(to)) { return canonical; }
+    if ("openai".equals(to)) {
+      for (Object value : ProxyJson.list(canonical.get("messages"))) {
+        Kv message = (Kv) value;
+        if (message.get("content") instanceof List<?>) {
+          message.set("content", parts(message.get("content")).stream().map(this::chatPart).toList());
+        }
+      }
+      return canonical;
+    }
     java.util.Map<String, String> callNames = new java.util.HashMap<>();
     for (Object value : ProxyJson.list(canonical.get("messages"))) {
       for (Object callValue : ProxyJson.list(ProxyJson.object(value).get("tool_calls"))) {
@@ -68,35 +76,40 @@ public class ProtocolConversionService {
         if (!blocks.isEmpty()) { messages.add(Kv.create().set("role", role).set("content", blocks)); }
       } else if ("gemini".equals(to)) {
         List<Kv> blocks = new ArrayList<>();
-        for (Kv part : parts) {
-          if (part.get("text") != null) { blocks.add(Kv.create().set("text", part.get("text"))); }
-          else if (part.get("image_url") != null) { blocks.add(geminiImage(part)); }
-        }
         if ("tool".equals(role)) {
           String id = message.getStr("tool_call_id");
           String name = callNames.getOrDefault(id, message.getStr("name"));
           Object result = message.get("content");
-          blocks = new ArrayList<>();
+          List<Kv> media = new ArrayList<>();
+          if (result instanceof List<?>) {
+            List<Object> textResults = new ArrayList<>();
+            for (Object item : ProxyJson.list(result)) {
+              Kv block = ProxyJson.object(item);
+              Kv attachment = geminiMedia(block);
+              if (attachment != null) { media.add(attachment); }
+              else if (block.get("text") != null) { textResults.add(block.get("text")); }
+              else { textResults.add(item); }
+            }
+            result = textResults;
+          }
           if (name == null) {
             blocks.add(Kv.create().set("text", "Tool result: " + JsonUtils.toJsonWithLongAsNumber(result)));
+            blocks.addAll(media);
           } else {
             Kv functionResponse = Kv.create().set("id", id).set("name", name);
-            List<Kv> media = new ArrayList<>();
-            if (result instanceof List<?>) {
-              List<Object> textResults = new ArrayList<>();
-              for (Object item : ProxyJson.list(result)) {
-                Kv block = ProxyJson.object(item);
-                if ("input_image".equals(block.getStr("type")) || "image_url".equals(block.getStr("type"))) { media.add(geminiImage(block)); }
-                else if (block.get("text") != null) { textResults.add(block.get("text")); }
-                else { textResults.add(item); }
-              }
-              result = textResults;
-            }
             functionResponse.set("response", Kv.create().set("result", result == null ? "" : result));
             if (!media.isEmpty()) { functionResponse.set("parts", media); }
             blocks.add(Kv.create().set("functionResponse", functionResponse));
           }
           role = "user";
+        } else {
+          for (Kv part : parts) {
+            if (part.get("text") != null) { blocks.add(Kv.create().set("text", part.get("text"))); }
+            else {
+              Kv media = geminiMedia(part);
+              if (media != null) { blocks.add(media); }
+            }
+          }
         }
         for (Object toolValue : ProxyJson.list(message.get("tool_calls"))) {
           Kv tool = ProxyJson.object(toolValue);
@@ -116,6 +129,10 @@ public class ProtocolConversionService {
         for (Kv part : parts) {
           if (part.get("text") != null) { blocks.add(Kv.create().set("type", "assistant".equals(role) ? "output_text" : "input_text").set("text", part.get("text"))); }
           else if (part.get("image_url") != null) { blocks.add(Kv.create().set("type", "input_image").set("image_url", imageUrl(part))); }
+          else {
+            MediaPart media = MediaPart.read(part);
+            if (media != null) { blocks.add(media.responses()); }
+          }
         }
         if (!blocks.isEmpty()) { inputs.add(Kv.create().set("type", "message").set("role", role).set("content", blocks)); }
         for (Object toolValue : ProxyJson.list(message.get("tool_calls"))) {
@@ -246,6 +263,8 @@ public class ProtocolConversionService {
             if ("input_image".equals(part.getStr("type"))) { blocks.add(Kv.create().set("type", "image_url").set("image_url", Kv.create().set("url", imageUrl(part)))); }
             else if (text instanceof String content && !content.isBlank()) { blocks.add(Kv.create().set("type", "text").set("text", content)); }
             else if (text != null && !(text instanceof String)) { blocks.add(Kv.create().set("type", "text").set("text", text)); }
+            else if (List.of("input_file", "input_audio", "input_video", "input_video_reference", "video_url")
+                .contains(ProxyJson.text(part, "type", ""))) { blocks.add(part); }
           }
           // Responses history carries an empty assistant message for tool-call turns; chat
           // upstreams reject or misread a blank turn, so only real content becomes a message.
@@ -273,19 +292,24 @@ public class ProtocolConversionService {
         for (Object partValue : ProxyJson.list(item.get("parts"))) {
           Kv part = ProxyJson.object(partValue);
           if (part.get("text") != null) { content.add(Kv.create().set("type", "text").set("text", part.get("text"))); }
-          else if (part.get("functionCall") != null) {
-            Kv function = ProxyJson.object(part.get("functionCall"));
+          else if (part.get("functionCall") != null || part.get("function_call") != null) {
+            Kv function = ProxyJson.object(part.getOrDefault("functionCall", part.get("function_call")));
             Kv convertedCall = call(ProxyJson.text(function, "id", function.getStr("name")), function.getStr("name"), JsonUtils.toJsonWithLongAsNumber(function.get("args")));
             withThoughtSignature(convertedCall, part.getStr("thoughtSignature"));
             calls.add(convertedCall);
-          } else if (part.get("functionResponse") != null) {
-            Kv function = ProxyJson.object(part.get("functionResponse"));
+          } else if (part.get("functionResponse") != null || part.get("function_response") != null) {
+            Kv function = ProxyJson.object(part.getOrDefault("functionResponse", part.get("function_response")));
+            Object resultContent = JsonUtils.toJsonWithLongAsNumber(function.get("response"));
+            if (!ProxyJson.list(function.get("parts")).isEmpty()) {
+              List<Object> output = new ArrayList<>();
+              output.add(Kv.create().set("type", "text").set("text", resultContent));
+              output.addAll(ProxyJson.list(function.get("parts")));
+              resultContent = output;
+            }
             messages.add(Kv.create().set("role", "tool").set("tool_call_id", ProxyJson.text(function, "id", function.getStr("name")))
-                .set("name", function.get("name")).set("content", JsonUtils.toJsonWithLongAsNumber(function.get("response"))));
-          } else if (part.get("inlineData") != null) {
-            Kv image = ProxyJson.object(part.get("inlineData"));
-            content.add(Kv.create().set("type", "image_url").set("image_url", Kv.create().set("url", "data:" + image.getStr("mimeType") + ";base64," + image.getStr("data"))));
-          }
+                .set("name", function.get("name")).set("content", resultContent));
+          } else if (part.containsKey("inlineData") || part.containsKey("inline_data")
+              || part.containsKey("fileData") || part.containsKey("file_data")) { content.add(part); }
         }
         if (!content.isEmpty() || !calls.isEmpty()) {
           Kv converted = Kv.create().set("role", "model".equals(item.getStr("role")) ? "assistant" : ProxyJson.text(item, "role", "user")).set("content", content);
@@ -415,10 +439,12 @@ public class ProtocolConversionService {
         output.add(Kv.create().set("type", "input_image").set("image_url", url));
       } else if ("image_url".equals(type)) {
         output.add(Kv.create().set("type", "input_image").set("image_url", imageUrl(part)));
-      } else if ("input_image".equals(type) || "input_file".equals(type)) {
+      } else if ("input_image".equals(type) || "input_file".equals(type) || part.containsKey("audio_url")) {
         output.add(Kv.create().set(part));
       } else {
-        output.add(Kv.create().set("type", "input_text").set("text", JsonUtils.toJsonWithLongAsNumber(part)));
+        MediaPart media = MediaPart.read(part);
+        output.add(media == null ? Kv.create().set("type", "input_text").set("text", JsonUtils.toJsonWithLongAsNumber(part))
+            : media.responses());
       }
     }
     return output;
@@ -457,7 +483,18 @@ public class ProtocolConversionService {
     }
     return url;
   }
+  private Kv chatPart(Kv part) {
+    MediaPart media = MediaPart.read(part);
+    if (media != null) { return media.chat(); }
+    if ("input_image".equals(part.getStr("type"))) {
+      return Kv.create().set("type", "image_url").set("image_url", Kv.create().set("url", imageUrl(part)));
+    }
+    if (part.get("text") != null) { return Kv.create().set("type", "text").set("text", part.get("text")); }
+    return part;
+  }
   private Kv anthropicPart(Kv part) {
+    MediaPart media = MediaPart.read(part);
+    if (media != null) { return media.anthropic(); }
     if ("input_text".equals(part.getStr("type")) || "output_text".equals(part.getStr("type"))) {
       return Kv.create().set("type", "text").set("text", part.get("text"));
     }
@@ -471,7 +508,10 @@ public class ProtocolConversionService {
     }
     return Kv.create().set("type", "image").set("source", source);
   }
-  private Kv geminiImage(Kv part) {
+  private Kv geminiMedia(Kv part) {
+    MediaPart media = MediaPart.read(part);
+    if (media != null) { return media.gemini(); }
+    if (part.get("image_url") == null && !"input_image".equals(part.getStr("type"))) { return null; }
     String url = imageUrl(part);
     if (url.startsWith("data:") && url.contains(";base64,")) {
       String[] segments = url.substring(5).split(";base64,", 2);
