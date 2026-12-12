@@ -6,7 +6,10 @@ import nexus.io.llm.proxy.service.ProxyWebSocketService;
 import nexus.io.tio.core.ChannelContext;
 import nexus.io.tio.http.common.HttpRequest;
 import nexus.io.tio.http.common.HttpResponse;
+import nexus.io.tio.http.common.HttpResponseStatus;
+import nexus.io.tio.websocket.common.Opcode;
 import nexus.io.tio.websocket.common.WebSocketRequest;
+import nexus.io.tio.websocket.common.WebSocketResponse;
 import nexus.io.tio.websocket.server.handler.IWebSocketHandler;
 
 public class ResponsesWebSocketHandler implements IWebSocketHandler {
@@ -18,7 +21,9 @@ public class ResponsesWebSocketHandler implements IWebSocketHandler {
   }
 
   public void onAfterHandshaked(HttpRequest request, HttpResponse response, ChannelContext channel) {
-    Aop.get(ProxyWebSocketService.class).opened(request, channel);
+    if (response.getStatus() == HttpResponseStatus.C101) {
+      Aop.get(ProxyWebSocketService.class).opened(request, channel);
+    }
   }
 
   public Object onText(WebSocketRequest request, String text, ChannelContext channel) throws Exception {
@@ -33,6 +38,9 @@ public class ResponsesWebSocketHandler implements IWebSocketHandler {
 
   public Object onClose(WebSocketRequest request, byte[] bytes, ChannelContext channel) {
     Aop.get(ProxyWebSocketService.class).close(channel);
-    return null;
+    WebSocketResponse reply = WebSocketResponse.fromBytes(bytes);
+    reply.setWsOpcode(Opcode.CLOSE);
+    reply.setKeepConnection(false);
+    return reply;
   }
 }

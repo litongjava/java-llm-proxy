@@ -1,217 +1,416 @@
 package nexus.io.llm.proxy.service;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import com.jfinal.kit.Kv;
-import nexus.io.chat.UniChatClient;
 import nexus.io.jfinal.aop.Aop;
-import nexus.io.llm.proxy.model.ProxyWebSocketSession;
+import nexus.io.llm.proxy.model.Provider;
 import nexus.io.llm.proxy.model.RequestRecord;
+import nexus.io.model.exception.BusinessException;
+import nexus.io.tio.boot.server.ChannelCloseHooks;
 import nexus.io.tio.core.ChannelContext;
 import nexus.io.tio.core.Tio;
 import nexus.io.tio.http.common.HttpRequest;
 import nexus.io.tio.utils.environment.EnvUtils;
 import nexus.io.tio.utils.json.JsonUtils;
-import nexus.io.tio.utils.snowflake.SnowflakeIdUtils;
 import nexus.io.tio.utils.validator.ParameterValidator;
+import nexus.io.tio.websocket.common.Opcode;
 import nexus.io.tio.websocket.common.WebSocketResponse;
-import okhttp3.Request;
 import okhttp3.HttpUrl;
-import okhttp3.Response;
-import okhttp3.WebSocket;
-import okhttp3.WebSocketListener;
-import okio.ByteString;
+import okhttp3.Request;
 
 public class ProxyWebSocketService {
-  private final ConcurrentHashMap<ChannelContext, ProxyWebSocketSession> sessions = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<ChannelContext, Session> sessions = new ConcurrentHashMap<>();
+  private final long idleNanos = TimeUnit.SECONDS.toNanos(Math.max(1, EnvUtils.getInt("proxy.websocket.idle-timeout-seconds", 600)));
 
   public ProxyWebSocketService() {
-    Executors.newSingleThreadScheduledExecutor(task -> {
-      Thread thread = new Thread(task, "proxy-websocket-cleanup"); thread.setDaemon(true); return thread;
-    }).scheduleWithFixedDelay(() -> {
-      for (ChannelContext channel : sessions.keySet()) {
-        if (channel.isClosed || channel.isRemoved) { close(channel); }
-      }
-    }, 10, 10, TimeUnit.SECONDS);
+    Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("proxy-websocket-cleanup").factory())
+        .scheduleWithFixedDelay(() -> sessions.values().forEach(Session::checkIdle), 1, 1, TimeUnit.SECONDS);
   }
 
   public void opened(HttpRequest request, ChannelContext channel) {
-    ProxyWebSocketSession session = new ProxyWebSocketSession();
-    session.request = request;
-    session.channel = channel;
+    Session session = new Session(request, channel);
     sessions.put(channel, session);
-    if (request.getRequestURI().contains("realtime")) {
-      synchronized (session) {
-        try { connect(session, Kv.create()); }
-        catch (RuntimeException error) { fail(session, error.getMessage()); }
-      }
-    }
+    ChannelCloseHooks.add(channel, () -> close(channel));
+    if (UpstreamLifecycle.disconnected(channel)) { close(channel); return; }
+    if (session.realtime) { session.submit(() -> session.start(Kv.create(), null)); }
   }
 
-  public void text(ChannelContext channel, String text) throws Exception {
-    ProxyWebSocketSession session = sessions.get(channel);
-    ParameterValidator.require(session != null && !session.closed, "WebSocket session is closed");
-    synchronized (session) {
-      Kv input = ProxyJson.parse(text);
-      if (session.upstream == null) { connect(session, input); }
-      if ("response.create".equals(input.getStr("type"))) {
-        ParameterValidator.require(session.record == null, "A response is already in progress");
-        begin(session, input, text);
-      }
-      ParameterValidator.require(session.upstream.send(JsonUtils.toJsonWithLongAsNumber(input)), "Upstream WebSocket send queue is full");
+  public void text(ChannelContext channel, String text) {
+    Session session = sessions.get(channel);
+    if (session != null) {
+      session.lastActivity = System.nanoTime();
+      session.submit(() -> session.start(ProxyJson.parse(text), text));
     }
   }
 
   public void bytes(ChannelContext channel, byte[] bytes) {
-    ProxyWebSocketSession session = sessions.get(channel);
-    ParameterValidator.require(session != null && session.upstream != null && session.upstream.send(ByteString.of(bytes)), "Upstream WebSocket is not ready");
-  }
-
-  private void connect(ProxyWebSocketSession session, Kv input) {
-    Kv nested = ProxyJson.object(input.get("response"));
-    String queryModel = session.request.getParam("model");
-    String fallbackModel = queryModel == null || queryModel.isBlank() ? session.requestedModel : queryModel;
-    String model = ProxyJson.text(input, "model", ProxyJson.text(nested, "model", fallbackModel));
-    model = ParameterValidator.text(model, "model", 256);
-    SettingsService.Selection selected = Aop.get(SettingsService.class).select(model, "responses", null, null, null, Set.of(), Aop.get(ToolScopeService.class).tool(session.request));
-    ParameterValidator.require("responses".equals(selected.provider().protocol) || "openai".equals(selected.provider().protocol), "WebSocket provider must support the Responses protocol");
-    session.provider = selected.provider();
-    session.requestedModel = model;
-    String endpoint = session.request.getRequestURI().contains("realtime") ? "/realtime" : "/responses";
-    String url = session.provider.baseUrl + endpoint;
-    if ("/realtime".equals(endpoint)) { url = HttpUrl.get(url).newBuilder().addQueryParameter("model", selected.model()).build().toString(); }
-    Request.Builder builder = new Request.Builder().url(url.replaceFirst("^http", "ws"));
-    session.request.getHeaders().forEach((key, value) -> {
-      if (!HeaderService.transport(key) && !HeaderService.secret(key) && !key.toLowerCase().startsWith("sec-websocket") && !"origin".equalsIgnoreCase(key)) { builder.header(key, value); }
-    });
-    if (session.provider.apiKey != null) { builder.header("Authorization", "Bearer " + session.provider.apiKey); }
-    session.provider.headers.forEach((key, value) -> builder.header(key.toString(), value.toString()));
-    Aop.get(OAuthTransportService.class).websocketHeaders(session.provider, builder, "/realtime".equals(endpoint));
-    session.upstreamRequestHeaders = HeaderService.redact(builder.build().headers().toMultimap());
-    ManagementHttpService transport = Aop.get(ManagementHttpService.class);
-    String proxy = ProxyJson.text(session.provider.metadata, "proxy_url", ProxyJson.text(session.provider.metadata, "proxy-url", transport.configuredProxy()));
-    session.upstream = UniChatClient.newWebSocket(transport.client(proxy, 0), builder.build(), new WebSocketListener() {
-      @Override public void onMessage(WebSocket socket, String message) {
-        synchronized (session) {
-          try {
-            Kv event = ProxyJson.parse(message);
-            String type = event.getStr("type");
-            RequestRecord record = session.record;
-            if (record != null) {
-              if (record.firstByteMs == 0) { record.firstByteMs = System.currentTimeMillis() - record.timestamp; }
-              if (Aop.get(SettingsService.class).snapshot().captureBodies) {
-                int limit = EnvUtils.getInt("proxy.capture.max-bytes", 4194304);
-                byte[] line = ("data: " + message + "\n\n").getBytes(StandardCharsets.UTF_8);
-                int keep = Math.min(line.length, Math.max(0, limit - session.captured.size()));
-                session.captured.write(line, 0, keep);
-                record.responseTruncated |= keep < line.length;
-              }
-              Aop.get(ProtocolFormatService.class).usage(record, message);
-              for (NativePlugin plugin : Aop.get(PluginService.class).enabled("websocket_response_observer")) {
-                plugin.call("websocket.response_event", Kv.create().set("RequestID", record.id).set("TraceID", record.id).set("SourceFormat", "openai-response")
-                    .set("Model", record.model).set("RequestedModel", record.model).set("Provider", session.provider.upstreamType).set("AuthID", session.provider.credentialName)
-                    .set("EventType", type).set("Payload", PluginHostCallbacks.encode(message.getBytes(StandardCharsets.UTF_8))).set("Metadata", Kv.create()));
-              }
-            }
-            if (!Tio.bSend(session.channel, WebSocketResponse.fromText(message, "UTF-8"))) { close(session.channel); return; }
-            if ("response.completed".equals(type) || "response.done".equals(type)) { finish(session, null); }
-            else if ("response.failed".equals(type) || "error".equals(type)) { finish(session, "Upstream WebSocket response failed"); }
-          } catch (Exception error) { fail(session, "WebSocket response processing failed"); }
-        }
-      }
-      @Override public void onMessage(WebSocket socket, ByteString bytes) {
-        Tio.send(session.channel, WebSocketResponse.fromBytes(bytes.toByteArray()));
-      }
-      @Override public void onFailure(WebSocket socket, Throwable error, Response response) { upstreamLost(session, socket, "Upstream WebSocket connection failed"); }
-      @Override public void onClosing(WebSocket socket, int code, String reason) { socket.close(code, reason); }
-      @Override public void onClosed(WebSocket socket, int code, String reason) { upstreamLost(session, socket, "Upstream WebSocket closed"); }
-      @Override public void onOpen(WebSocket socket, Response response) {
-        synchronized (session) {
-          session.upstreamResponseHeaders = HeaderService.redact(response.headers().toMultimap());
-          if (session.record != null) {
-            session.record.upstreamResponseHeaders = session.upstreamResponseHeaders;
-            session.record.responseHeaders = session.record.upstreamResponseHeaders;
-          }
-        }
-      }
-    });
-  }
-
-  private void begin(ProxyWebSocketSession session, Kv input, String original) {
-    String requested = ProxyJson.text(input, "model", ProxyJson.text(ProxyJson.object(input.get("response")), "model", session.requestedModel));
-    String resolved = Aop.get(ModelRoutingService.class).resolve(session.provider, requested, Aop.get(ToolScopeService.class).tool(session.request));
-    ParameterValidator.require(resolved != null, "Model is not available on this WebSocket connection");
-    RequestRecord record = new RequestRecord();
-    record.id = String.valueOf(SnowflakeIdUtils.id()); record.timestamp = System.currentTimeMillis(); record.method = "WEBSOCKET";
-    record.path = session.request.getRequestURI(); record.protocol = "responses"; record.model = resolved; record.requestedModel = requested; record.provider = session.provider.name;
-    record.stream = true; record.status = 200; record.apiKeyName = String.valueOf(session.request.getLocalAttribute("proxy.identity"));
-    record.requestHeaders = HeaderService.redact(session.request.getHeaders());
-    record.upstreamRequestHeaders = session.upstreamRequestHeaders;
-    record.upstreamResponseHeaders = session.upstreamResponseHeaders;
-    record.responseHeaders = session.upstreamResponseHeaders;
-    if (input.containsKey("response")) { Kv response = ProxyJson.object(input.get("response")); response.set("model", resolved); input.set("response", response); }
-    else { input.set("model", resolved); }
-    if (Aop.get(SettingsService.class).snapshot().captureBodies) {
-      int limit = EnvUtils.getInt("proxy.capture.max-bytes", 4194304);
-      byte[] bytes = Aop.get(RequestImageService.class).externalize(original).getBytes(StandardCharsets.UTF_8);
-      record.requestBody = new String(Arrays.copyOf(bytes, Math.min(bytes.length, limit)), StandardCharsets.UTF_8);
-      record.requestTruncated = bytes.length > limit;
-      byte[] translated = Aop.get(RequestImageService.class).externalize(JsonUtils.toJsonWithLongAsNumber(input)).getBytes(StandardCharsets.UTF_8);
-      record.upstreamRequestBody = new String(Arrays.copyOf(translated, Math.min(translated.length, limit)), StandardCharsets.UTF_8);
+    Session session = sessions.get(channel);
+    if (session != null) {
+      session.lastActivity = System.nanoTime();
+      session.submit(() -> {
+        if (session.upstream != null) { session.upstream.send(bytes); }
+        else { session.error(400, "invalid_request_error", "WebSocket is not ready", null); }
+      });
     }
-    session.record = record; session.captured.reset();
-  }
-
-  private void finish(ProxyWebSocketSession session, String error) {
-    synchronized (session) {
-      RequestRecord record = session.record;
-      if (record == null) { return; }
-      session.record = null;
-      record.error = error; record.status = error == null ? 200 : 502;
-      record.durationMs = System.currentTimeMillis() - record.timestamp;
-      record.responseBody = session.captured.size() == 0 ? null : session.captured.toString(StandardCharsets.UTF_8);
-      record.upstreamResponseBody = record.responseBody;
-      record.cost = (record.inputTokens * session.provider.inputPrice + record.outputTokens * session.provider.outputPrice) / 1000000;
-      Aop.get(StorageService.class).record(record);
-      Aop.get(PluginHookService.class).completed(record);
-    }
-  }
-
-  private void upstreamLost(ProxyWebSocketSession session, WebSocket socket, String message) {
-    synchronized (session) {
-      if (session.closed || session.upstream != socket) { return; }
-      if (session.request.getRequestURI().contains("realtime")) {
-        fail(session, message);
-        return;
-      }
-      session.upstream = null;
-      session.upstreamRequestHeaders = Kv.create();
-      session.upstreamResponseHeaders = Kv.create();
-      if (session.record != null) {
-        finish(session, message);
-        Tio.send(session.channel, WebSocketResponse.fromText(JsonUtils.toJsonWithLongAsNumber(
-            Kv.create().set("type", "error").set("error", Kv.create().set("message", message))), "UTF-8"));
-      }
-    }
-  }
-
-  private void fail(ProxyWebSocketSession session, String message) {
-    finish(session, message);
-    Tio.send(session.channel, WebSocketResponse.fromText(JsonUtils.toJsonWithLongAsNumber(Kv.create().set("type", "error").set("error", Kv.create().set("message", message))), "UTF-8"));
-    close(session.channel);
-    Tio.remove(session.channel, message);
   }
 
   public void close(ChannelContext channel) {
-    ProxyWebSocketSession session = sessions.remove(channel);
-    if (session != null) {
-      session.closed = true;
-      finish(session, "WebSocket session closed before completion");
-      if (session.upstream != null) { session.upstream.cancel(); }
+    Session session = sessions.remove(channel);
+    if (session == null) { return; }
+    // Do not queue cancellation behind a slow write, a handshake or a credential refresh.
+    session.closed = true;
+    WebSocketUpstream socket = session.upstream;
+    if (socket != null) { socket.cancel(); }
+    session.worker.execute(() -> session.finish(499, "Client disconnected"));
+    session.worker.shutdown();
+  }
+
+  @FunctionalInterface private interface Work { void run() throws Exception; }
+
+  /** Only the virtual worker mutates turn state. No session lock spans I/O or a plugin call. */
+  private final class Session implements WebSocketUpstream.Listener {
+    final ChannelContext channel;
+    final HttpRequest request;
+    final boolean realtime;
+    final String tool;
+    final ExecutorService worker = Executors.newSingleThreadExecutor(Thread.ofVirtual().name("ws-session-", 0).factory());
+    final Set<String> responseIds = new HashSet<>();
+    final int captureLimit = EnvUtils.getInt("proxy.capture.max-bytes", 4194304);
+    volatile WebSocketUpstream upstream;
+    volatile long lastActivity = System.nanoTime();
+    volatile boolean closed;
+    Provider provider;
+    String requestedModel;
+    Kv requestHeaders = Kv.create();
+    Kv responseHeaders = Kv.create();
+    RequestRecord record;
+    CredentialRetryState retry;
+    Kv pending;
+    Utf8Capture capture;
+    boolean refreshed;
+
+    Session(HttpRequest request, ChannelContext channel) {
+      this.channel = channel;
+      this.request = request;
+      realtime = request.getRequestURI().contains("realtime");
+      tool = Aop.get(ToolScopeService.class).tool(request);
+    }
+
+    void submit(Work work) {
+      if (closed) { return; }
+      try {
+        worker.execute(() -> {
+          if (closed) { return; }
+          try {
+            work.run();
+          } catch (BusinessException e) {
+            reject(e.getStatus(), "Request rejected");
+          } catch (Exception e) {
+            reject(502, "WebSocket request processing failed");
+          }
+        });
+      } catch (RejectedExecutionException stopped) {
+        if (!closed) { throw stopped; }
+      }
+    }
+
+    void checkIdle() {
+      if (System.nanoTime() - lastActivity < idleNanos) { return; }
+      submit(() -> {
+        if (System.nanoTime() - lastActivity < idleNanos) { return; }
+        if (record != null) { finish(504, "Upstream WebSocket idle timeout"); }
+        close(channel);
+        byte[] reason = "Idle timeout".getBytes(StandardCharsets.UTF_8);
+        WebSocketResponse frame = WebSocketResponse.fromBytes(ByteBuffer.allocate(2 + reason.length).putShort((short) 1001).put(reason).array());
+        frame.setWsOpcode(Opcode.CLOSE);
+        frame.setKeepConnection(false);
+        if (!Tio.send(channel, frame)) { Tio.remove(channel, "WebSocket idle"); }
+      });
+    }
+
+    void start(Kv input, String original) throws Exception {
+      boolean create = "response.create".equals(input.getStr("type"));
+      if (create && record != null) {
+        error(409, "response_in_progress", "A response is already in progress", null);
+        return;
+      }
+      if (realtime && original != null && !create && upstream != null) {
+        upstream.send(original);
+        return;
+      }
+      if (!realtime && !create) {
+        error(400, "invalid_request_error", "Expected response.create", null);
+        return;
+      }
+      String previous = ProxyJson.text(input, "previous_response_id", null);
+      if (upstream != null && !upstream.reusable()) { detach(); }
+      if (previous != null && (upstream == null || !responseIds.contains(previous))) {
+        missingPrevious();
+        return;
+      }
+      String fallback = request.getParam("model");
+      if (fallback == null || fallback.isBlank()) { fallback = requestedModel; }
+      Kv nested = ProxyJson.object(input.get("response"));
+      String model = ProxyJson.text(input, "model", ProxyJson.text(nested, "model", fallback));
+      requestedModel = ParameterValidator.text(model, "model", 256);
+      retry = new CredentialRetryState();
+      retry.tool = tool;
+      refreshed = false;
+      String resolved = upstream == null ? null : Aop.get(ModelRoutingService.class).resolve(provider, requestedModel, tool);
+      if (previous != null && resolved == null) { missingPrevious(); return; }
+      if (resolved == null || (previous == null && !Aop.get(RoutingService.class).available(provider, resolved))) {
+        detach();
+        SettingsService.Selection selection = Aop.get(SettingsService.class).select(requestedModel, "responses", null, null,
+            request.getHeader("x-session-id"), Set.of(), tool);
+        provider = selection.provider();
+        resolved = selection.model();
+      }
+      if (create) { begin(input, original, previous != null); }
+      attempt(resolved);
+    }
+
+    void begin(Kv input, String original, boolean incremental) {
+      pending = input;
+      record = new RequestRecord();
+      record.id = retry.requestId;
+      record.timestamp = retry.startedAt;
+      record.method = "WEBSOCKET";
+      record.transport = "websocket";
+      record.incremental = incremental;
+      record.path = request.getRequestURI();
+      record.protocol = "responses";
+      record.requestedModel = requestedModel;
+      record.reasoningEffort = ReasoningEffortService.extract(input);
+      record.stream = true;
+      record.apiKeyName = String.valueOf(request.getLocalAttribute("proxy.identity"));
+      record.source = request.getHeader("user-agent");
+      record.requestHeaders = HeaderService.redact(request.getHeaders());
+      if (Aop.get(SettingsService.class).snapshot().captureBodies) {
+        capture = new Utf8Capture();
+        String body = Aop.get(RequestImageService.class).externalize(original);
+        record.requestBody = Utf8Capture.prefix(body, captureLimit);
+        record.requestTruncated = record.requestBody.length() < body.length();
+      }
+    }
+
+    void attempt(String model) throws Exception {
+      while (!closed) {
+        ParameterValidator.require("responses".equals(provider.protocol) || "openai".equals(provider.protocol),
+            "WebSocket provider must support the Responses protocol");
+        if (record != null) {
+          record.provider = provider.name;
+          record.model = model;
+        }
+        int status = upstream == null ? connect(model) : 101;
+        if (closed) { return; }
+        if (record != null) {
+          record.upstreamRequestHeaders = requestHeaders;
+          record.upstreamResponseHeaders = record.responseHeaders = responseHeaders;
+        }
+        if (status == 101) {
+          if (pending != null) {
+            if (pending.containsKey("response")) {
+              pending.set("response", ProxyJson.object(pending.get("response")).set("model", model));
+            } else { pending.set("model", model); }
+            String payload = JsonUtils.toJsonWithLongAsNumber(pending);
+            if (capture != null) {
+              record.upstreamRequestBody = Utf8Capture.prefix(Aop.get(RequestImageService.class).externalize(payload), captureLimit);
+            }
+            upstream.send(payload);
+          }
+          return;
+        }
+        String retryAfter = responseHeaders.getStr("retry-after");
+        detach();
+        if (status == 401 && refresh()) { continue; }
+        if (!advance(status, retryAfter)) {
+          String message = "Upstream WebSocket handshake failed";
+          finish(status, message);
+          error(status, "upstream_handshake_failed", message, retryAfter);
+          return;
+        }
+        model = retry.next.model();
+      }
+    }
+
+    int connect(String model) throws Exception {
+      String url = provider.baseUrl + (realtime ? "/realtime" : "/responses");
+      if (realtime) { url = HttpUrl.get(url).newBuilder().addQueryParameter("model", model).build().toString(); }
+      Request.Builder builder = new Request.Builder().url(url);
+      request.getHeaders().forEach((key, value) -> {
+        if (!HeaderService.transport(key) && !HeaderService.secret(key)) { builder.header(key, value); }
+      });
+      if (provider.apiKey != null) { builder.header("Authorization", "Bearer " + provider.apiKey); }
+      provider.headers.forEach((name, value) -> {
+        String configured = value.toString();
+        String actual = configured.startsWith("$") ? request.getHeader(configured.substring(1)) : configured;
+        if (actual != null) { builder.header(name.toString(), actual); }
+      });
+      Aop.get(OAuthTransportService.class).websocketHeaders(provider, builder, realtime);
+      Request outbound = builder.build();
+      requestHeaders = HeaderService.redact(outbound.headers().toMultimap());
+      responseHeaders = Kv.create();
+      String proxy = ProxyJson.text(provider.metadata, "proxy_url", ProxyJson.text(provider.metadata, "proxy-url",
+          Aop.get(ManagementHttpService.class).configuredProxy()));
+      upstream = new WebSocketUpstream(outbound, proxy, this);
+      if (closed) { detach(); return 499; }
+      WebSocketUpstream.Handshake result = upstream.awaitHandshake();
+      responseHeaders = result.headers();
+      return result.status();
+    }
+
+    boolean refresh() {
+      if (refreshed || provider.credentialName == null || closed) { return false; }
+      refreshed = true;
+      try {
+        CredentialService credentials = Aop.get(CredentialService.class);
+        provider.metadata = credentials.refreshed(provider.credentialName, true);
+        provider.apiKey = credentials.accessToken(provider.metadata);
+        return true;
+      } catch (Exception ignored) {
+        return false; // Preserve the original 401, not the refresh endpoint's failure.
+      }
+    }
+
+    boolean advance(int status, String retryAfter) {
+      if (record == null || !CredentialRetryState.retryable(status)) { return false; }
+      Aop.get(RoutingService.class).result(provider, record.model, status, retryAfter);
+      if (realtime || record.incremental || pending == null || (status != 429 && status < 500)) { return false; }
+      if (!retry.advance(provider, requestedModel, "responses", null, request.getHeader("x-session-id"))) { return false; }
+      detach();
+      provider = retry.next.provider();
+      refreshed = false;
+      return true;
+    }
+
+    @Override public void received(WebSocketUpstream source, byte[] payload, boolean binary) {
+      submit(() -> {
+        if (source != upstream) { return; }
+        try {
+          if (record != null) { lastActivity = System.nanoTime(); }
+          if (binary) { pending = null; }
+          if (!binary && !observe(payload)) { return; }
+          // Backpressure only this virtual worker. The close hook can still cancel the socket immediately.
+          WebSocketResponse frame = binary ? WebSocketResponse.fromBytes(payload) : new WebSocketResponse(payload);
+          if (!closed && !Tio.bSend(channel, frame)) { close(channel); Tio.remove(channel, "WebSocket write failed"); }
+        } finally {
+          if (source == upstream && !closed) { source.resume(); }
+        }
+      });
+    }
+
+    boolean observe(byte[] payload) throws Exception {
+      String message = new String(payload, StandardCharsets.UTF_8);
+      Kv event = ProxyJson.parse(message);
+      String type = event.getStr("type");
+      Kv response = ProxyJson.object(event.get("response"));
+      Kv error = ProxyJson.object(event.get("error"));
+      if (error.isEmpty()) { error = ProxyJson.object(response.get("error")); }
+      boolean failed = "error".equals(type) || "response.failed".equals(type);
+      boolean expired = "websocket_connection_limit_reached".equals(error.getStr("code"));
+      if (expired) { detach(); }
+      if (record == null) { return true; }
+      int status = (int) ProxyJson.number(event, "status", ProxyJson.number(event, "status_code",
+          ProxyJson.number(error, "status", ProxyJson.number(error, "status_code", 502))));
+      if (failed && !expired) {
+        if (status == 401 && !realtime && pending != null && !record.incremental && refresh()) {
+          detach();
+          attempt(record.model);
+          return false;
+        }
+        String after = retryAfter(error);
+        if (after == null) { after = retryAfter(event); }
+        if (advance(status, after)) {
+          attempt(retry.next.model());
+          return false;
+        }
+      }
+      pending = null; // No replay after any event has been delivered.
+      if (record.firstByteMs == 0) { record.firstByteMs = Math.max(1, System.currentTimeMillis() - record.timestamp); }
+      if (capture != null && !record.responseTruncated) {
+        byte[] line = ("data: " + message + "\n\n").getBytes(StandardCharsets.UTF_8);
+        int keep = Math.min(line.length, Math.max(0, captureLimit - capture.size()));
+        capture.write(line, 0, keep);
+        record.responseTruncated = keep < line.length;
+      }
+      Aop.get(ProtocolFormatService.class).usage(record, message);
+      for (NativePlugin plugin : Aop.get(PluginService.class).enabled("websocket_response_observer")) {
+        plugin.call("websocket.response_event", Kv.create().set("RequestID", record.id).set("TraceID", record.id).set("SourceFormat", "openai-response")
+            .set("Model", record.model).set("RequestedModel", requestedModel).set("Provider", provider.upstreamType).set("AuthID", provider.credentialName)
+            .set("EventType", type).set("Payload", PluginHostCallbacks.encode(payload)).set("Metadata", Kv.create()));
+      }
+      if (failed) {
+        finish(status, ProxyJson.text(error, "message", "Upstream WebSocket response failed"));
+      } else if ("response.completed".equals(type) || "response.done".equals(type) || "response.incomplete".equals(type)) {
+        String id = response.getStr("id");
+        if (id != null) { responseIds.add(id); }
+        finish(200, null);
+      }
+      return true;
+    }
+
+    @Override public void lost(WebSocketUpstream source) {
+      submit(() -> {
+        if (source != upstream) { return; }
+        detach();
+        if (record != null || realtime) { reject(502, "Upstream WebSocket closed"); }
+      });
+    }
+
+    void detach() {
+      WebSocketUpstream socket = upstream;
+      upstream = null;
+      responseIds.clear();
+      if (socket != null) { socket.cancel(); }
+    }
+
+    void finish(int status, String message) {
+      if (record == null) { return; }
+      RequestRecord done = record;
+      record = null;
+      pending = null;
+      done.error = message;
+      done.status = status;
+      done.responseBody = done.upstreamResponseBody = capture == null || capture.size() == 0 ? null : capture.utf8();
+      capture = null;
+      lastActivity = System.nanoTime();
+      Aop.get(ProxyService.class).finish(done, provider, Aop.get(SettingsService.class).snapshot());
+    }
+
+    void reject(int status, String message) {
+      detach();
+      finish(closed ? 499 : status, message);
+      error(status, "websocket_error", message, null);
+    }
+
+    void missingPrevious() {
+      error(400, "previous_response_not_found", "Previous response is not on this connection; resend full input", null);
+    }
+
+    String retryAfter(Kv event) {
+      Kv headers = ProxyJson.object(event.get("headers"));
+      for (Object key : headers.keySet()) {
+        if ("retry-after".equalsIgnoreCase(key.toString())) { return ProxyJson.text(headers, key.toString(), null); }
+      }
+      return null;
+    }
+
+    void error(int status, String code, String message, String after) {
+      if (closed) { return; }
+      Kv detail = Kv.create().set("type", status == 400 ? "invalid_request_error" : "server_error").set("code", code).set("message", message);
+      Kv event = Kv.create().set("type", "error").set("status", status).set("error", detail);
+      if (after != null) { event.set("headers", Kv.create().set("retry-after", after)); }
+      WebSocketResponse frame = WebSocketResponse.fromText(JsonUtils.toJsonWithLongAsNumber(event), "UTF-8");
+      if (realtime) { frame.setKeepConnection(false); }
+      if (!Tio.send(channel, frame)) { close(channel); }
     }
   }
 }
