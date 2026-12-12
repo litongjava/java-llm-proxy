@@ -32,6 +32,19 @@ public class ManagementHttpService {
   public OkHttpClient client(String proxyUrl, int timeoutSeconds) {
     OkHttpClient.Builder builder = baseClient.newBuilder().callTimeout(timeoutSeconds, TimeUnit.SECONDS)
         .readTimeout(timeoutSeconds, TimeUnit.SECONDS).writeTimeout(timeoutSeconds, TimeUnit.SECONDS);
+    OutboundProxy outbound = outboundProxy(proxyUrl);
+    builder.proxy(outbound.proxy());
+    if (outbound.authorization() != null) {
+      builder.proxyAuthenticator(new BasicProxyAuthenticator(outbound.authorization()));
+    }
+    return builder.build();
+  }
+
+  record OutboundProxy(Proxy proxy, String authorization) {
+    @Override public String toString() { return proxy.type().name(); }
+  }
+
+  static OutboundProxy outboundProxy(String proxyUrl) {
     String trimmed = proxyUrl == null ? "" : proxyUrl.trim();
     if (!trimmed.isEmpty() && !"direct".equalsIgnoreCase(trimmed) && !"none".equalsIgnoreCase(trimmed)) {
       URI uri = URI.create(trimmed);
@@ -46,18 +59,16 @@ public class ManagementHttpService {
       InetSocketAddress address = "socks5h".equals(scheme)
           ? InetSocketAddress.createUnresolved(uri.getHost(), port)
           : new InetSocketAddress(uri.getHost(), port);
-      builder.proxy(new Proxy(type, address));
+      String authorization = null;
       if (uri.getRawUserInfo() != null) {
         BusinessException.require(type == Proxy.Type.HTTP, 400, "PROXY_AUTH", "Authenticated SOCKS requires a configured system transport");
         String[] user = uri.getRawUserInfo().split(":", 2);
-        String authorization = Credentials.basic(URLDecoder.decode(user[0], StandardCharsets.UTF_8),
+        authorization = Credentials.basic(URLDecoder.decode(user[0], StandardCharsets.UTF_8),
             user.length > 1 ? URLDecoder.decode(user[1], StandardCharsets.UTF_8) : "");
-        builder.proxyAuthenticator(new BasicProxyAuthenticator(authorization));
       }
-    } else {
-      builder.proxy(Proxy.NO_PROXY);
+      return new OutboundProxy(new Proxy(type, address), authorization);
     }
-    return builder.build();
+    return new OutboundProxy(Proxy.NO_PROXY, null);
   }
 
   // OkHttp compares proxy authenticators when deciding whether a pooled connection is eligible.
