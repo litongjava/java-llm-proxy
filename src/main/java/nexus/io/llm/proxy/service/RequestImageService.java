@@ -9,8 +9,9 @@ import nexus.io.tio.utils.environment.EnvUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Extracts images from captured log copies only; never alters upstream payloads. */
+/** Extract images and omit other inline media from captured copies only, before truncation. */
 public class RequestImageService {
+  static final String OMITTED = "[media omitted: ";
   private static final Logger log = LoggerFactory.getLogger(RequestImageService.class);
   private final Path directory;
 
@@ -29,34 +30,52 @@ public class RequestImageService {
   }
 
   public String externalize(String body) {
-    if (body == null || !(body.contains("data:image/") || body.contains("\"base64\"")
+    if (body == null || !(body.contains(";base64,") || body.contains("\"base64\"") || body.contains("\"file_data\"")
+        || body.contains("\"input_audio\"") || body.contains("\"input_video\"")
         || body.contains("\"inlineData\"") || body.contains("\"inline_data\""))) return body;
     try {
       Object value = JSON.parse(body);
       boolean[] changed = { false };
       Object result = visit(value, changed);
       return changed[0] ? JSON.toJSONString(result) : body;
-    } catch (Exception error) {
-      // A capture or disk failure must not break the live request or lose its log.
-      log.warn("Cannot externalize captured request images ({})", error.getClass().getSimpleName());
+    } catch (RuntimeException error) {
+      log.warn("Cannot parse captured request ({})", error.getClass().getSimpleName());
+      if (body.length() > 8192) { return OMITTED + "unparseable capture]"; }
       return body;
     }
   }
 
   @SuppressWarnings("unchecked")
-  private Object visit(Object value, boolean[] changed) throws Exception {
-    if (value instanceof String text && text.startsWith("data:image/")) {
+  private Object visit(Object value, boolean[] changed) {
+    if (value instanceof String text && text.startsWith("data:")) {
       int separator = text.indexOf(";base64,");
       if (separator > 0) {
+        if (!text.startsWith("data:image/")) {
+          changed[0] = true;
+          return placeholder(text.substring(5, separator), text.length() - separator - 8);
+        }
         String path = save(text.substring(5, separator), text.substring(separator + 8));
         if (path != null) { changed[0] = true; return path; }
       }
     } else if (value instanceof Map<?, ?> raw) {
       Map<String, Object> map = (Map<String, Object>) raw;
+      if (map.get("file_data") instanceof String file && !file.startsWith("data:") && !file.startsWith(OMITTED)) {
+        map.put("file_data", placeholder("file", file.length()));
+        changed[0] = true;
+      }
+      for (String key : List.of("input_audio", "input_video")) {
+        if (key.equals(map.get("type")) || map.get(key) instanceof Map<?, ?>) {
+          Map<?, ?> block = map.get(key) instanceof Map<?, ?> nested ? nested : map;
+          String format = block.get("format") instanceof String name ? name : "unknown";
+          omitData(block, key.substring(6) + "/" + ("mp3".equals(format) ? "mpeg" : format), changed);
+        }
+      }
       if ("image".equals(map.get("type")) && map.get("source") instanceof Map<?, ?> source
           && "base64".equals(source.get("type"))) {
         String path = save(source.get("media_type"), source.get("data"));
         if (path != null) { map.put("source", new LinkedHashMap<>(Map.of("type", "url", "url", path))); changed[0] = true; }
+      } else if (map.get("source") instanceof Map<?, ?> source && "base64".equals(source.get("type"))) {
+        omitData(source, source.get("media_type"), changed);
       }
       for (String key : List.of("inlineData", "inline_data")) {
         if (map.get(key) instanceof Map<?, ?> inline) {
@@ -68,6 +87,8 @@ public class RequestImageService {
             map.put(camel ? "fileData" : "file_data", new LinkedHashMap<>(Map.of(
                 camel ? "mimeType" : "mime_type", mime, camel ? "fileUri" : "file_uri", path)));
             changed[0] = true;
+          } else if (!(mime instanceof String type && type.startsWith("image/"))) {
+            omitData(inline, mime, changed);
           }
         }
       }
@@ -79,7 +100,29 @@ public class RequestImageService {
     return value;
   }
 
-  private String save(Object mime, Object data) throws Exception {
+  @SuppressWarnings("unchecked")
+  private static void omitData(Map<?, ?> block, Object mime, boolean[] changed) {
+    if (block.get("data") instanceof String data && !data.startsWith(OMITTED)) {
+      ((Map<String, Object>) block).put("data", placeholder(mime, data.length()));
+      changed[0] = true;
+    }
+  }
+
+  private static String placeholder(Object mime, int length) {
+    String label = mime instanceof String type && type.matches("[a-zA-Z0-9.+/-]{1,80}") ? type : "file";
+    return OMITTED + label + ", " + length + " base64 chars]";
+  }
+
+  private String save(Object mime, Object data) {
+    try { return saveImage(mime, data); }
+    catch (Exception error) {
+      // A failed image write must not restore unrelated audio or video into the log.
+      log.warn("Cannot externalize captured image ({})", error.getClass().getSimpleName());
+      return null;
+    }
+  }
+
+  private String saveImage(Object mime, Object data) throws Exception {
     if (!(mime instanceof String type) || !type.matches("image/(png|jpeg|jpg|gif|webp|avif)")
         || !(data instanceof String encoded)) return null;
     byte[] bytes;

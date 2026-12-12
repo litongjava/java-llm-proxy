@@ -218,6 +218,8 @@ export function RequestDetailDialog({ requestId, onClose }: { requestId: string;
         <textarea id="proxy-manual-copy" ref={manualCopyRef} readOnly wrap="off" value={copyResult.manualText} />
       </>}
       {!detail && !error && <p>{label('Loading…', '加载中…')}</p>}
+      {(detail?.requestBody?.includes('[media omitted: ') || detail?.upstreamRequestBody?.includes('[media omitted: ')) &&
+        <p>{label('Inline media was omitted from the log. Copy includes placeholders, not file contents.', '日志已省略内嵌媒体。复制的内容包含占位符，不包含文件数据。')}</p>}
       {detail && (detail.requestTruncated || detail.responseTruncated) && <p>{label('Captured body reached the configured size limit.', '捕获内容已达到配置的大小上限。')}</p>}
       <div className="proxy-request-content">
         <nav className="proxy-request-nav" aria-label={label('Request sections', '请求详情导航')}>

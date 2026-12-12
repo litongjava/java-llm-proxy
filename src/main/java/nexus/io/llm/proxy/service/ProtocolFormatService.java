@@ -181,8 +181,16 @@ public class ProtocolFormatService {
       }
     } else if (value instanceof Map<?, ?> map) {
       String image = imageUrl(map);
+      String media = mediaPlaceholder(map);
       if (image != null) {
         out.append("\n\n![Image](<").append(image).append(">)\n\n");
+      } else if (media != null) {
+        out.append("\n\n`").append(media).append("`\n\n");
+      } else if ("function_call_output".equals(map.get("type")) && map.get("output") instanceof List<?>) {
+        appendSection(out, "TOOL RESULT", map.get("output"));
+      } else if (map.get("functionResponse") instanceof Map<?, ?> function && function.containsKey("parts")) {
+        appendSection(out, "TOOL RESULT", function.get("response"));
+        appendText(out, function.get("parts"));
       } else if (map.containsKey("text")) {
         appendText(out, map.get("text"));
       } else if (map.containsKey("content")) {
@@ -195,6 +203,20 @@ public class ProtocolFormatService {
     } else {
       out.append(value);
     }
+  }
+
+  private String mediaPlaceholder(Map<?, ?> map) {
+    for (String key : List.of("file_data", "audio_url", "video_url", "file_url", "data", "url")) {
+      if (map.get(key) instanceof String text && text.startsWith(RequestImageService.OMITTED)
+          && text.length() < 150 && text.matches("\\[media omitted: [a-zA-Z0-9.+/,-]+, [0-9]+ base64 chars\\]")) { return text; }
+    }
+    for (String key : List.of("file", "input_audio", "input_video", "video_url", "source", "inlineData", "inline_data")) {
+      if (map.get(key) instanceof Map<?, ?> nested) {
+        String result = mediaPlaceholder(nested);
+        if (result != null) { return result; }
+      }
+    }
+    return null;
   }
 
   private String imageUrl(Map<?, ?> map) {

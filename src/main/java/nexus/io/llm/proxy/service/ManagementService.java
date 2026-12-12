@@ -300,7 +300,6 @@ public class ManagementService {
 
   private void applyProbeBody(RequestRecord record, String body) {
     ProxySettings settings = Aop.get(SettingsService.class).snapshot();
-    String originalRequest = record.requestBody;
     if (!settings.captureBodies) {
       record.requestBody = null;
       record.upstreamRequestBody = null;
@@ -309,6 +308,7 @@ public class ManagementService {
       return;
     }
     int limit = EnvUtils.getInt("proxy.capture.max-bytes", 4194304);
+    String originalRequest = Aop.get(RequestImageService.class).externalize(record.requestBody);
     String requestBody = Utf8Capture.prefix(originalRequest, limit);
     String responseBody = Utf8Capture.prefix(body, limit);
     record.requestBody = requestBody;

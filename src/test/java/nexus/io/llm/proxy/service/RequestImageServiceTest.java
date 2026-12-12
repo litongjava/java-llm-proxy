@@ -12,6 +12,42 @@ import static org.junit.Assert.*;
 public class RequestImageServiceTest {
   @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+  @Test public void omitsMediaBeforeTruncatingBothCapturesIncludingNestedToolHistory() {
+    RequestImageService service = new RequestImageService(temporary.getRoot().toPath());
+    String payload = "QUJD".repeat(1100000);
+    for (String part : List.of(
+        "{\"type\":\"input_file\",\"filename\":\"a.pdf\",\"file_data\":\"data:application/pdf;base64,BYTES\"}",
+        "{\"type\":\"file\",\"file\":{\"filename\":\"a.pdf\",\"file_data\":\"BYTES\"}}",
+        "{\"type\":\"input_audio\",\"audio_url\":\"data:audio/wav;base64,BYTES\"}",
+        "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"BYTES\",\"format\":\"mp3\"}}",
+        "{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,BYTES\"}}",
+        "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"BYTES\"}}",
+        "{\"inline_data\":{\"mime_type\":\"video/webm\",\"data\":\"BYTES\"}}",
+        "{\"inlineData\":{\"mimeType\":\"audio/mpeg\",\"data\":\"BYTES\"}}")) {
+      String original = "{\"input\":[{\"type\":\"function_call_output\",\"output\":[" + part.replace("BYTES", payload)
+          + ",{\"type\":\"input_text\",\"text\":\"still here\"}]}],\"metadata\":{\"data\":\"not media\"}}";
+      String stored = service.externalize(original);
+      assertTrue(stored.length() < 400);
+      assertEquals(stored, service.externalize(stored));
+      assertTrue(stored.contains("not media"));
+      RequestRecord record = new RequestRecord();
+      record.requestBody = stored;
+      String prompt = new ProtocolFormatService().format(record).getPrompt();
+      assertTrue(prompt, prompt.contains("4400000 base64 chars]"));
+      assertTrue(prompt, prompt.contains("still here"));
+    }
+  }
+
+  @Test public void imageWriteFailureDoesNotRestoreMediaBytes() throws Exception {
+    Path root = temporary.getRoot().toPath();
+    Files.writeString(root.resolve("request-images"), "not a directory");
+    String captured = new RequestImageService(root).externalize("""
+        {"image_url":"data:image/png;base64,QUJD","audio_url":"data:audio/wav;base64,YWJj"}
+        """);
+    assertFalse(captured.contains("YWJj"));
+    assertTrue(captured.contains("audio/wav, 4 base64 chars"));
+  }
+
   @Test public void storesCommonProtocolsOnceAndFormatsRelativeImages() throws Exception {
     Path root = temporary.getRoot().toPath();
     RequestImageService service = new RequestImageService(root);
