@@ -231,9 +231,6 @@ public class ProxyService {
         if ("claude".equals(provider.upstreamType)) {
           builder.header("anthropic-beta", "oauth-2025-04-20");
         }
-        if ("codex".equals(provider.upstreamType) && provider.metadata.getStr("account_id") != null) {
-          builder.header("ChatGPT-Account-Id", provider.metadata.getStr("account_id"));
-        }
       } else if ("anthropic".equals(upstreamProtocol)) {
         builder.header("x-api-key", provider.apiKey);
       } else if ("gemini".equals(upstreamProtocol)) {

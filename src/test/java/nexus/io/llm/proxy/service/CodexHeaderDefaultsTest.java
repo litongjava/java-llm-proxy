@@ -135,15 +135,36 @@ public class CodexHeaderDefaultsTest {
   }
 
   @Test
-  public void websocketHeadersDoNotAddDefaults() {
-    Request.Builder builder = request();
-    transport.headers(provider("codex", "oauth"), builder);
-    Request request = builder.build();
-    assertNull(request.header("session-id"));
-    assertNull(request.header("thread-id"));
-    assertNull(request.header("x-client-request-id"));
-    assertNull(request.header("x-codex-beta-features"));
-    assertNull(request.header("user-agent"));
-    assertEquals("codex_cli_rs", request.header("originator"));
+  public void websocketMatchesHttpExceptBetaAndHttpOnlyHeaders() {
+    Provider codex = provider("codex", "oauth");
+    codex.metadata.set("account_id", "test-account");
+    Request client = request().header("User-Agent", "custom-client").header("originator", "client")
+        .header("X-Dcl-Session-Id", "session").header("X-DCL-New-Header", "private").header("X-App", "cli")
+        .header("X-Client-Request-Id", "request").header("X-Other", "keep")
+        .header("Content-Type", "application/json").header("Content-Length", "9").build();
+    Request http = build(codex, client.newBuilder());
+    Request.Builder builder = client.newBuilder();
+    transport.websocketHeaders(codex, builder, false);
+    Request ws = builder.build();
+    assertEquals("responses=experimental", http.header("OpenAI-Beta"));
+    assertEquals("text/event-stream", http.header("Accept"));
+    assertEquals("responses_websockets=2026-02-06", ws.header("OpenAI-Beta"));
+    Request.Builder expected = http.newBuilder().removeHeader("OpenAI-Beta");
+    for (String name : new String[]{"Accept", "Content-Type", "Content-Length"}) {
+      assertNull(name, ws.header(name));
+      expected.removeHeader(name);
+    }
+    assertEquals(expected.build().headers().toMultimap(), ws.newBuilder().removeHeader("OpenAI-Beta").build().headers().toMultimap());
+    assertEquals("test-account", ws.header("ChatGPT-Account-Id"));
+    assertEquals("codex_cli_rs", ws.header("originator"));
+    assertTrue(ws.header("user-agent").startsWith("codex-tui/"));
+    assertEquals("session", ws.header("session-id"));
+    assertEquals("session", ws.header("thread-id"));
+    assertEquals("request", ws.header("x-client-request-id"));
+    assertEquals("remote_compaction_v2", ws.header("x-codex-beta-features"));
+    assertEquals("keep", ws.header("x-other"));
+    assertNull(ws.header("x-app"));
+    assertNull(ws.header("x-dcl-new-header"));
+    assertNull(ws.header("x-dcl-session-id"));
   }
 }

@@ -8,6 +8,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -140,12 +141,29 @@ public class OAuthTransportService {
       }
       request.removeHeader("x-dcl-session-id");
     }
+    codexHeaders(provider, request, current);
+  }
+
+  public void websocketHeaders(Provider provider, Request.Builder request, boolean realtime) {
+    headers(provider, request);
+    Request current = request.build();
+    if (!realtime) { codexHeaders(provider, request, current); }
+    for (String name : current.headers().names()) {
+      String lower = name.toLowerCase(Locale.ROOT);
+      if (HeaderService.transport(lower) || lower.startsWith("sec-websocket-") || lower.equals("accept")
+          || lower.equals("accept-encoding") || lower.startsWith("content-") || lower.equals("expect")
+          || lower.equals("origin") || lower.equals("referer")) {
+        request.removeHeader(name);
+      }
+    }
+    request.header("OpenAI-Beta", realtime ? "realtime=v1" : "responses_websockets=2026-02-06");
+  }
+
+  private static void codexHeaders(Provider provider, Request.Builder request, Request current) {
     if (!"codex".equals(provider.upstreamType) || !"oauth".equals(provider.authType)) { return; }
     request.header("User-Agent", codexUserAgent());
-    request.removeHeader("x-dcl-arch");
-    request.removeHeader("x-dcl-os");
-    request.removeHeader("x-dcl-retry-count");
-    request.removeHeader("x-dcl-runtime");
+    String account = provider.metadata.getStr("account_id");
+    if (account != null) { request.header("ChatGPT-Account-Id", account); }
     if (current.header("x-codex-beta-features") == null) { request.header("x-codex-beta-features", "remote_compaction_v2"); }
     String session = current.header("session-id");
     if (session == null) { session = current.header("thread-id"); }
@@ -158,9 +176,9 @@ public class OAuthTransportService {
     if (current.header("thread-id") == null) { request.header("thread-id", session); }
     if (current.header("x-client-request-id") == null) { request.header("x-client-request-id", UUID.randomUUID().toString()); }
     // dcl-specific headers only identify the client to this proxy; do not leak them to chatgpt.com.
-    request.removeHeader("x-dcl-session-id");
-    request.removeHeader("x-dcl-request-kind");
-    request.removeHeader("x-dcl-turn-id");
+    for (String name : current.headers().names()) {
+      if (name.toLowerCase(Locale.ROOT).startsWith("x-dcl-")) { request.removeHeader(name); }
+    }
     request.removeHeader("x-app");
   }
   private static String codexUserAgent() {

@@ -53,7 +53,6 @@ public class ProxyWebSocketService {
   }
 
   public void text(ChannelContext channel, String text) throws Exception {
-    ParameterValidator.require(text.length() <= EnvUtils.getInt("proxy.websocket.max-message-chars", 4194304), "WebSocket message exceeds size limit");
     ProxyWebSocketSession session = sessions.get(channel);
     ParameterValidator.require(session != null && !session.closed, "WebSocket session is closed");
     synchronized (session) {
@@ -91,8 +90,7 @@ public class ProxyWebSocketService {
     });
     if (session.provider.apiKey != null) { builder.header("Authorization", "Bearer " + session.provider.apiKey); }
     session.provider.headers.forEach((key, value) -> builder.header(key.toString(), value.toString()));
-    Aop.get(OAuthTransportService.class).headers(session.provider, builder);
-    builder.header("OpenAI-Beta", "/realtime".equals(endpoint) ? "realtime=v1" : "responses_websockets=2026-02-06");
+    Aop.get(OAuthTransportService.class).websocketHeaders(session.provider, builder, "/realtime".equals(endpoint));
     session.upstreamRequestHeaders = HeaderService.redact(builder.build().headers().toMultimap());
     ManagementHttpService transport = Aop.get(ManagementHttpService.class);
     String proxy = ProxyJson.text(session.provider.metadata, "proxy_url", ProxyJson.text(session.provider.metadata, "proxy-url", transport.configuredProxy()));

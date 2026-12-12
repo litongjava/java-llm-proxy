@@ -4,7 +4,10 @@
 
 ## 对话与压缩
 
-- `POST /tools/codex/v1/responses`：Responses 请求发送到 Responses 上游，不经过 Chat Completions 或 Anthropic 的通用协议转换。仍应用配置的路由、Payload 规则及 OAuth 参数兼容处理。Codex OAuth 的 HTTP 请求会为缺失的 `session-id`、`thread-id`、`x-client-request-id`、`x-codex-beta-features` 补充默认值，并统一使用按运行平台生成的 `user-agent`（客户端已有 UA 也会被覆盖）；其余同名头客户端已有值时保持不变，同时移除客户端的 `x-dcl-*` 标识头。WebSocket 与 Live 路径不注入。
+- `POST /tools/codex/v1/responses`：HTTP 请求使用 HTTP 上游，不经过 Chat Completions 或 Anthropic 的通用协议转换。仍应用配置的路由、Payload 规则及 OAuth 参数兼容处理。
+- `GET /tools/codex/v1/responses`（WebSocket 升级）：代理连接 WebSocket 上游，使用 `OpenAI-Beta: responses_websockets=2026-02-06`，不发送 SSE 的 `Accept` 或 HTTP 请求体头。发送 `response.create` 文本消息，每次只处理一个请求。`previous_response_id` 只在原上游连接有效；收到 `previous_response_not_found` 后应重发完整输入。单帧及分片合计上限默认 32 MiB（`server.websocket.max-message-size`，字节）；空闲默认 600 秒（`proxy.websocket.idle-timeout-seconds`），PING 不算请求。
+
+Codex OAuth 的两条 Responses 路径共用身份头处理：覆盖客户端 UA 为按平台生成的 `user-agent`，设置 `originator` 和账号 ID，为缺失的 `session-id`、`thread-id`、`x-client-request-id`、`x-codex-beta-features` 补充默认值。没有会话和线程 ID 时优先使用 `x-dcl-session-id`，转发前移除所有 `x-dcl-*` 及 `x-app`。Live 不使用这套默认值。
 - `POST /tools/codex/v1/responses/compact`：返回 `response.compaction` 和完整 `output` 数组。
 
 Codex OAuth 使用 `/responses` 中的原生 `compaction_trigger` 完成压缩，代理把结果适配为独立压缩接口的返回格式。此流程不使用普通提示词摘要。其他支持独立压缩接口的 Responses 提供商继续使用各自的 `/responses/compact`。
