@@ -31,7 +31,9 @@ public class PublicModelService {
 
   private Kv gemini(Kv model) {
     String id = model.getStr("id");
-    return Kv.create().set("name", "models/" + id).set("displayName", id)
+    Kv result = Kv.create().set("name", "models/" + id).set("displayName", id)
         .set("supportedGenerationMethods", List.of("generateContent"));
+    if (model.containsKey("modalities")) { result.set("modalities", model.get("modalities")); }
+    return result;
   }
 }

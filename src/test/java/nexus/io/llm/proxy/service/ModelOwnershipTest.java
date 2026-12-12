@@ -8,6 +8,21 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ModelOwnershipTest {
+  @Test public void publishesOnlyInputsDeclaredByAllSourcesOfAlias() {
+    var models = new LinkedHashMap<String, Kv>();
+    Provider provider = new Provider();
+    ManagementService.addModel(models, "alias", "one", provider, Kv.create()
+        .set("supportedInputModalities", List.of("TEXT", "audio", "video", "audio")));
+    Kv entry = models.get("alias");
+    assertEquals(List.of("text", "audio", "video"), ProxyJson.object(entry.get("modalities")).get("input"));
+    ManagementService.addModel(models, "alias", "two", provider, Kv.create()
+        .set("modalities", Kv.create().set("input", List.of("text", "audio")).set("output", List.of("video"))));
+    assertEquals(List.of("text", "audio"), ProxyJson.object(entry.get("modalities")).get("input"));
+    ManagementService.addModel(models, "alias", "unknown", provider, null);
+    ManagementService.addModel(models, "alias", "three", provider, Kv.create().set("input_modalities", List.of("text")));
+    assertFalse(entry.containsKey("modalities"));
+  }
+
   @Test public void retainsRealOwnersAndDistinctSourcesWithoutCredentialNames() {
     var models = new LinkedHashMap<String,Kv>();
     Provider codex = new Provider();codex.upstreamType="codex";codex.name="private-account@example.com";codex.credentialName="private.json";

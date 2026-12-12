@@ -100,8 +100,25 @@ public class ManagementService {
     if (!owners.contains(owner)) { owners.add(owner); }
     entry.set("owned_by", owners.size() == 1 ? owners.getFirst() : "multiple");
     @SuppressWarnings("unchecked") List<Kv> sources = (List<Kv>) entry.get("sources");
+    // An alias may fail over to any of its sources. Advertise only their common declared inputs.
+    List<String> inputs = declaredInputs(details);
+    if (!sources.isEmpty()) {
+      List<?> previous = ProxyJson.list(ProxyJson.object(entry.get("modalities")).get("input"));
+      inputs = inputs.stream().filter(previous::contains).toList();
+    }
+    if (inputs.isEmpty()) { entry.remove("modalities"); }
+    else { entry.set("modalities", Kv.create().set("input", inputs)); }
     Kv origin = Kv.create().set("provider", source).set("model", actual).set("owned_by", owner);
     if (!sources.contains(origin)) { sources.add(origin); }
+  }
+
+  private static List<String> declaredInputs(Kv details) {
+    if (details == null) { return List.of(); }
+    Object inputs = ProxyJson.object(details.get("modalities")).get("input");
+    if (inputs == null) { inputs = details.get("supportedInputModalities"); }
+    if (inputs == null) { inputs = details.get("input_modalities"); }
+    return ProxyJson.list(inputs).stream().filter(String.class::isInstance).map(String.class::cast)
+        .map(value -> value.trim().toLowerCase(Locale.ROOT)).filter(value -> !value.isEmpty()).distinct().toList();
   }
 
   public Kv health(String id) throws Exception {
