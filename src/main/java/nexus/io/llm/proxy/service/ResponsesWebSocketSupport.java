@@ -5,6 +5,7 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import com.jfinal.kit.Kv;
+import nexus.io.llm.proxy.model.Provider;
 import nexus.io.tio.http.common.HttpRequest;
 
 /** Short-lived capability hints only. Never retain inputs, response ids or credentials here. */
@@ -22,11 +23,13 @@ final class ResponsesWebSocketSupport {
   ResponsesWebSocketSupport(LongSupplier clock) { this.clock = clock; }
 
   synchronized String unsupported(Endpoint endpoint) {
+    if (endpoint == null) { return null; }
     Hint hint = endpoints.get(endpoint);
     return hint != null && clock.getAsLong() < hint.expires ? hint.reason : null;
   }
 
   synchronized void observed(Endpoint endpoint, String reason) {
+    if (endpoint == null) { return; }
     Hint old = endpoints.remove(endpoint);
     // A valid first event is evidence of support, a 101 is not. Briefly back off after a transient loss.
     long now = clock.getAsLong();
@@ -87,27 +90,42 @@ final class ResponsesWebSocketSupport {
         || message.contains("model ") && (message.contains("does not exist") || message.contains("not supported"));
   }
 
-  static boolean protocolError(Kv error) {
-    String code = ProxyJson.text(error, "code", "");
-    return switch (code) {
-      case CODE, "unsupported_websocket", "protocol_error", "websocket_protocol_error", "invalid_event",
-          "invalid_event_type", "unsupported_event", "unsupported_event_type", "unknown_event_type" -> true;
-      default -> "protocol_error".equals(error.get("type"));
-    };
+  static boolean codexAccount(Provider provider) {
+    // The API Access section is also named "codex", but may point at an unrelated Responses service.
+    return "oauth".equals(provider.authType) && "codex".equals(provider.upstreamType)
+        || "https://chatgpt.com/backend-api/codex".equals(provider.baseUrl);
   }
 
-  static boolean validEvent(Kv event) {
-    String type = ProxyJson.text(event, "type", "");
+  static Endpoint cacheKey(Provider provider, String model) {
+    // A single bad frame on the shared Codex endpoint must not suppress another account's socket.
+    return codexAccount(provider) ? null : new Endpoint(provider.baseUrl, model);
+  }
+
+  // Evidence of a turn, NOT an allowlist for forwarding. Unknown events and telemetry may occur
+  // anywhere, including before response.created and between the last delta and response.completed.
+  static boolean startsTurn(String type) {
     return switch (type) {
-      case "response.completed", "response.incomplete", "response.done", "response.failed", "response.cancelled" ->
-          event.get("response") instanceof java.util.Map<?, ?>;
-      case "error" -> !ProxyJson.object(event.get("error")).isEmpty() || event.get("code") != null;
-      case "response.created", "response.queued", "response.in_progress" -> true;
-      case "response.output_item.added", "response.output_item.done" -> event.get("item") instanceof java.util.Map<?, ?>;
-      default -> type.startsWith("response.") && (type.endsWith(".delta") && event.containsKey("delta")
-          || type.endsWith(".added") || type.endsWith(".done") || type.endsWith(".in_progress")
-          || type.endsWith(".completed") || type.endsWith(".searching") || type.endsWith(".partial_image")
-          || type.endsWith(".interpreting") || type.endsWith(".generating") || type.endsWith(".failed"));
+      case "error", "response.created", "response.queued", "response.in_progress", "response.completed",
+          "response.incomplete", "response.done", "response.failed", "response.cancelled",
+          "response.output_item.added", "response.output_item.done", "response.content_part.added",
+          "response.content_part.done", "response.output_text.delta", "response.output_text.done",
+          "response.output_text.annotation.added", "response.refusal.delta", "response.refusal.done",
+          "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+          "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+          "response.reasoning_text.delta", "response.reasoning_text.done", "response.reasoning.delta",
+          "response.function_call_arguments.delta", "response.function_call_arguments.done",
+          "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
+          "response.audio.delta", "response.audio.done", "response.audio_transcript.delta", "response.audio_transcript.done",
+          "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed",
+          "response.file_search_call.in_progress", "response.file_search_call.searching", "response.file_search_call.completed",
+          "response.code_interpreter_call.in_progress", "response.code_interpreter_call.interpreting",
+          "response.code_interpreter_call.completed", "response.code_interpreter_call_code.delta", "response.code_interpreter_call_code.done",
+          "response.image_generation_call.in_progress", "response.image_generation_call.generating",
+          "response.image_generation_call.partial_image", "response.image_generation_call.completed",
+          "response.mcp_call.in_progress", "response.mcp_call.completed", "response.mcp_call.failed",
+          "response.mcp_call_arguments.delta", "response.mcp_call_arguments.done",
+          "response.mcp_list_tools.in_progress", "response.mcp_list_tools.completed", "response.mcp_list_tools.failed" -> true;
+      default -> false;
     };
   }
 }

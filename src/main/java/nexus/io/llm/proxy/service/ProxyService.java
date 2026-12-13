@@ -509,8 +509,9 @@ public class ProxyService {
       payload.set("stream_options", ProxyJson.object(payload.get("stream_options")).set("include_usage", true));
     }
     payload = Aop.get(PluginHookService.class).thinking(payload, provider, selection.model());
-    payload = Aop.get(OAuthTransportService.class).payload(provider, payload, selection.model(), endpoint,
-        "websocket".equals(record.transport));
+    if (!"websocket".equals(record.transport) || !ResponsesWebSocketSupport.codexAccount(provider)) {
+      payload = Aop.get(OAuthTransportService.class).payload(provider, payload, selection.model(), endpoint);
+    }
     if (OpenCodeGoService.supports(provider, endpoint)) { OpenCodeGoService.prepareTools(payload); }
     return payload;
   }

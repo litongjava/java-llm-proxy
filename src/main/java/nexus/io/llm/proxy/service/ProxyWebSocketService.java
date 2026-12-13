@@ -2,6 +2,7 @@ package nexus.io.llm.proxy.service;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -14,6 +15,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONException;
 import com.jfinal.kit.Kv;
 import nexus.io.jfinal.aop.Aop;
@@ -98,6 +100,7 @@ public class ProxyWebSocketService {
   }
 
   @FunctionalInterface private interface Work { void run() throws Exception; }
+  private record Prelude(String type, byte[] data) {}
 
   /** Only the virtual worker mutates turn state. No session lock spans I/O or a plugin call. */
   private final class Session implements WebSocketUpstream.Listener {
@@ -107,6 +110,9 @@ public class ProxyWebSocketService {
     final String tool;
     final ExecutorService worker = Executors.newSingleThreadExecutor(Thread.ofVirtual().name("ws-session-", 0).factory());
     final Map<String, String> responseIds = new HashMap<>();
+    final ArrayDeque<Prelude> prelude = new ArrayDeque<>();
+    final int preludeLimit = EnvUtils.getInt("server.websocket.max-message-size", 33554432);
+    long preludeBytes;
     final int captureLimit = EnvUtils.getInt("proxy.capture.max-bytes", 4194304);
     volatile WebSocketUpstream upstream;
     volatile long lastActivity = System.nanoTime();
@@ -189,12 +195,10 @@ public class ProxyWebSocketService {
         error(400, "invalid_request_error", "Expected response.create", null);
         return;
       }
-      if (!realtime && input.get("response") instanceof Map<?, ?>) {
-        Kv nestedRequest = ProxyJson.object(input.remove("response"));
-        input.putAll(nestedRequest);
-        input.set("type", "response.create");
-      }
-      String previous = ProxyJson.text(input, "previous_response_id", null);
+      Kv nested = ProxyJson.object(input.get("response"));
+      String nestedPrevious = ProxyJson.text(nested, "previous_response_id", null);
+      String previous = ProxyJson.text(input, "previous_response_id", nestedPrevious);
+      if (nestedPrevious != null && !nestedPrevious.equals(previous)) { missingPrevious(); return; }
       if (upstream != null && !upstream.reusable()) { detach(); }
       if (previous != null && (upstream == null || !responseIds.containsKey(previous))) {
         missingPrevious();
@@ -202,7 +206,6 @@ public class ProxyWebSocketService {
       }
       String fallback = request.getParam("model");
       if (fallback == null || fallback.isBlank()) { fallback = requestedModel; }
-      Kv nested = ProxyJson.object(input.get("response"));
       String model = ProxyJson.text(input, "model", ProxyJson.text(nested, "model", fallback));
       requestedModel = ParameterValidator.text(model, "model", 256);
       settings = Aop.get(SettingsService.class).snapshot();
@@ -237,7 +240,7 @@ public class ProxyWebSocketService {
       selection = next;
       provider = resolved;
       socketProxy = proxy;
-      endpoint = new ResponsesWebSocketSupport.Endpoint(provider.baseUrl, next.model());
+      endpoint = ResponsesWebSocketSupport.cacheKey(provider, next.model());
     }
 
     void begin(Kv input, String original, boolean incremental) {
@@ -341,15 +344,28 @@ public class ProxyWebSocketService {
       if (realtime) {
         outgoing.set("response", ProxyJson.object(outgoing.get("response")).set("model", model));
       } else {
-        Aop.get(ReasoningIssuerService.class).filter(outgoing, "responses", issuerSession, provider, model);
+        boolean codex = ResponsesWebSocketSupport.codexAccount(provider);
+        boolean nested = outgoing.get("response") instanceof Map<?, ?>;
+        if (nested) {
+          Kv response = ProxyJson.object(outgoing.remove("response"));
+          if (codex) { outgoing = response; }
+          else { outgoing.putAll(response); }
+        }
+        Object previous = outgoing.get("previous_response_id");
+        // The original Codex socket accepts the signed input window verbatim, even after restart.
+        ReasoningIssuerService issuers = Aop.get(ReasoningIssuerService.class);
+        if (!codex || ReasoningIssuerService.STRIP.equals(issuers.mode(provider))) {
+          issuers.filter(outgoing, "responses", issuerSession, provider, model);
+        }
         outgoing = Aop.get(PluginHookService.class).transformRequest(outgoing, "responses", "responses", model, true);
         outgoing = ProxyService.adapt(request, outgoing, settings, selection, provider, record, "/responses", tool);
-        outgoing.set("type", "response.create");
-        outgoing.remove("stream");
+        if (!codex) { outgoing.remove("stream"); }
         // A payload rule must never turn a delta into a standalone request.
-        if (record.incremental) { outgoing.set("previous_response_id", pending.get("previous_response_id")); }
+        if (previous != null) { outgoing.set("previous_response_id", previous); }
         else { outgoing.remove("previous_response_id"); }
         record.reasoningEffort = ReasoningEffortService.forRecord(outgoing, record.reasoningEffort);
+        if (codex && nested) { outgoing = ProxyJson.object(pending).set("response", outgoing); }
+        outgoing.set("type", "response.create");
       }
       String payload = JsonUtils.toJsonWithLongAsNumber(outgoing);
       if (capture != null) {
@@ -400,7 +416,7 @@ public class ProxyWebSocketService {
       if (!retry.advance(provider, route.model(), "responses", route.provider(), sessionId)) { return false; }
       Provider candidate = ProxyService.resolve(retry.next.provider(), "responses", "/responses");
       if (!"responses".equals(candidate.protocol) || "http".equals(candidate.metadata.get("responses-transport"))
-          || SUPPORT.unsupported(new ResponsesWebSocketSupport.Endpoint(candidate.baseUrl, retry.next.model())) != null) {
+          || SUPPORT.unsupported(ResponsesWebSocketSupport.cacheKey(candidate, retry.next.model())) != null) {
         return false; // Never disguise an account error as lack of WebSocket support.
       }
       detach();
@@ -413,7 +429,6 @@ public class ProxyWebSocketService {
       submit(() -> {
         if (source != upstream) { return; }
         try {
-          if (!realtime && record == null) { return; }
           if (record != null) { lastActivity = System.nanoTime(); }
           byte[] data = payload;
           if (binary) {
@@ -421,42 +436,67 @@ public class ProxyWebSocketService {
             pending = null;
           } else {
             Kv event;
-            try { event = ProxyJson.parse(new String(data, StandardCharsets.UTF_8)); }
+            if (data.length == 0) { protocolError(); return; }
+            try { event = ProxyJson.object(JSON.parse(data)); }
             catch (RuntimeException invalid) { protocolError(); return; }
-            if (!realtime && event.containsKey("error") && (!event.containsKey("type")
-                || "error".equals(event.get("type")) && event.get("error") instanceof String)) {
-              // Some gateways send the HTTP error envelope on an upgraded connection.
-              if (event.get("error") instanceof String text) { event.set("error", Kv.create().set("message", text)); }
-              data = JsonUtils.toJsonWithLongAsNumber(event.set("type", "error")).getBytes(StandardCharsets.UTF_8);
-            }
-            // Rate-limit telemetry alone doesn't establish Responses support or complete a turn.
-            if (!realtime && ("codex.rate_limits".equals(event.get("type")) || "rate_limits.updated".equals(event.get("type")))) {
-              if (pending != null) { return; }
-            } else if (!realtime && !ResponsesWebSocketSupport.validEvent(event)) { protocolError(); return; }
-            if (!realtime && "error".equals(event.get("type")) && OpenCodeGoService.supports(provider, "/responses")) {
-              data = OpenCodeGoService.modelError(data, record.model);
-              event = ProxyJson.parse(new String(data, StandardCharsets.UTF_8));
+            // Inspect gateway error envelopes without reserializing the client's frame.
+            if (!event.containsKey("type") && event.get("error") != null) { event.set("type", "error"); }
+            String type = ProxyJson.text(event, "type", "");
+            if (!realtime && pending != null && !accept(type, data)) { return; }
+            if (!realtime && record != null && "error".equals(type) && OpenCodeGoService.supports(provider, "/responses")) {
+              byte[] adapted = OpenCodeGoService.modelError(data, record.model);
+              if (adapted != data) {
+                data = adapted;
+                event = ProxyJson.parse(new String(data, StandardCharsets.UTF_8));
+              }
             }
             if (!observe(event, data)) { return; }
           }
-          // Backpressure only this virtual worker. The close hook can still cancel the socket immediately.
-          WebSocketResponse frame = binary ? WebSocketResponse.fromBytes(data) : new WebSocketResponse(data);
-          if (!closed && !Tio.bSend(channel, frame)) { close(channel); Tio.remove(channel, "WebSocket write failed"); }
+          relay(binary ? WebSocketResponse.fromBytes(data) : new WebSocketResponse(data));
         } finally {
           if (source == upstream && !closed) { source.resume(); }
         }
       });
     }
 
+    // Run only while waiting for a turn. After acceptance even a new vendor event passes straight through.
+    boolean accept(String type, byte[] data) throws Exception {
+      if (!ResponsesWebSocketSupport.startsTurn(type)) {
+        // Bound storage including per-frame overhead. A resource limit must never authorize a replay.
+        preludeBytes += data.length + 64L;
+        if (preludeBytes > preludeLimit) { reject(413, "BODY_LIMIT", "WebSocket prelude is too large"); }
+        else { prelude.addLast(new Prelude(type, data)); }
+        return false;
+      }
+      stopWatch();
+      if (!"error".equals(type) && !"response.failed".equals(type)) { SUPPORT.observed(endpoint, null); }
+      if (!prelude.isEmpty()) { pending = null; } // Even credential retries are unsafe after the first released byte.
+      while (!prelude.isEmpty()) {
+        Prelude held = prelude.removeFirst();
+        track(held.type(), held.data());
+        if (!relay(new WebSocketResponse(held.data()))) { return false; }
+      }
+      preludeBytes = 0;
+      return true;
+    }
+
+    boolean relay(WebSocketResponse frame) {
+      // Backpressure only this virtual worker. The close hook can still cancel the socket immediately.
+      if (closed) { return false; }
+      if (Tio.bSend(channel, frame)) { return true; }
+      close(channel);
+      Tio.remove(channel, "WebSocket write failed");
+      return false;
+    }
+
     boolean observe(Kv event, byte[] payload) throws Exception {
-      String message = new String(payload, StandardCharsets.UTF_8);
-      String type = event.getStr("type");
+      String type = ProxyJson.text(event, "type", "");
       Kv response = ProxyJson.object(event.get("response"));
       Kv error = ProxyJson.object(event.get("error"));
       if (error.isEmpty()) { error = ProxyJson.object(response.get("error")); }
       if (error.isEmpty() && "error".equals(type)) { error = event; }
       boolean failed = "error".equals(type) || "response.failed".equals(type);
-      boolean expired = "websocket_connection_limit_reached".equals(error.getStr("code"));
+      boolean expired = failed && "websocket_connection_limit_reached".equals(error.getStr("code"));
       if (expired) { detach(); }
       if (record == null) { return true; }
       int defaultStatus = switch (ProxyJson.text(error, "code", "")) {
@@ -468,13 +508,6 @@ public class ProxyWebSocketService {
       };
       int status = (int) ProxyJson.number(event, "status", ProxyJson.number(event, "status_code",
           ProxyJson.number(error, "status", ProxyJson.number(error, "status_code", defaultStatus))));
-      if (failed && !realtime && !ResponsesWebSocketSupport.accountError(status)
-          && !ResponsesWebSocketSupport.modelError(error) && ResponsesWebSocketSupport.protocolError(error)) {
-        protocolError();
-        return false;
-      }
-      if (!realtime && pending != null && !failed) { SUPPORT.observed(endpoint, null); }
-      stopWatch();
       if (failed && !expired) {
         if (status == 401 && !realtime && pending != null && !record.incremental && refresh()) {
           detach();
@@ -489,6 +522,21 @@ public class ProxyWebSocketService {
         }
       }
       pending = null; // No replay after any event has been delivered.
+      track(type, payload);
+      if (failed) {
+        finish(status, ProxyJson.text(error, "message", "Upstream WebSocket response failed"));
+      } else if ("response.cancelled".equals(type)) {
+        finish(499, "Response cancelled");
+      } else if ("response.completed".equals(type) || "response.done".equals(type) || "response.incomplete".equals(type)) {
+        String id = response.getStr("id");
+        if (id != null) { responseIds.put(id, record.model); }
+        finish(200, null);
+      }
+      return true;
+    }
+
+    void track(String type, byte[] payload) throws Exception {
+      String message = new String(payload, StandardCharsets.UTF_8);
       if (record.firstByteMs == 0) { record.firstByteMs = Math.max(1, System.currentTimeMillis() - record.timestamp); }
       if (!realtime || (capture != null && !record.responseTruncated)) {
         byte[] line = ("data: " + message + "\n\n").getBytes(StandardCharsets.UTF_8);
@@ -508,16 +556,6 @@ public class ProxyWebSocketService {
             .set("Model", record.model).set("RequestedModel", requestedModel).set("Provider", provider.upstreamType).set("AuthID", provider.credentialName)
             .set("EventType", type).set("Payload", PluginHostCallbacks.encode(payload)).set("Metadata", Kv.create()));
       }
-      if (failed) {
-        finish(status, ProxyJson.text(error, "message", "Upstream WebSocket response failed"));
-      } else if ("response.cancelled".equals(type)) {
-        finish(499, "Response cancelled");
-      } else if ("response.completed".equals(type) || "response.done".equals(type) || "response.incomplete".equals(type)) {
-        String id = response.getStr("id");
-        if (id != null) { responseIds.put(id, record.model); }
-        finish(200, null);
-      }
-      return true;
     }
 
     @Override public void lost(WebSocketUpstream source) {
@@ -531,6 +569,8 @@ public class ProxyWebSocketService {
 
     void detach() {
       stopWatch();
+      prelude.clear();
+      preludeBytes = 0;
       WebSocketUpstream socket = upstream;
       upstream = null;
       responseIds.clear();

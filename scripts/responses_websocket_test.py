@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from codex_websocket_fixtures import PRELUDE, wire
 from websocket_integration_test import create, event, frame, free_port, send_frame, USAGE
 
 
@@ -155,6 +156,10 @@ class Mock(BaseHTTPRequestHandler):
                         'text': {'type': 'response.output_text.delta', 'delta': 'hello'},
                         'tool': {'type': 'response.output_item.done', 'output_index': 0,
                                  'item': {'type': 'function_call', 'call_id': 'call', 'name': 'tool', 'arguments': '{}'}}}[stage])
+                if action.startswith('prelude-'):
+                    action = action.removeprefix('prelude-')
+                    for line in PRELUDE + [wire('rate_limits.updated'), wire('response.unknown.done'), wire('keepalive')]:
+                        send_frame(self.wfile, line)
                 if action == 'close':
                     return
                 if action in ('silent', 'hold'):
@@ -166,8 +171,10 @@ class Mock(BaseHTTPRequestHandler):
                     send_frame(self.wfile, b'{bad')
                 elif action == 'binary':
                     send_frame(self.wfile, b'bytes', opcode=2)
-                elif action == 'wrong':
-                    send_frame(self.wfile, {'type': 'hello'})
+                elif action == 'heartbeats':
+                    for _ in range(35):
+                        send_frame(self.wfile, wire('vendor.keepalive'))
+                        time.sleep(.2)
                 elif action == 'protocol':
                     send_frame(self.wfile, {'type': 'error', 'status': 400, 'error': {'code': 'protocol_error'}})
                 elif action == 'model':
@@ -219,9 +226,15 @@ def exercise(proxy, base):
         path, headers = Mock.gets[-1]
         assert path == '/native/responses' and headers['X-Group'] == 'shared' and headers['X-Copied'] == 'prefix'
         assert headers['Authorization'] == 'Bearer dummy' and Mock.turns[-1][1]['model'] == 'good'
+        nested = {'model': 'group/good', 'input': 'delta', 'previous_response_id': 'r0'}
+        send_frame(ws, {'type': 'response.create', 'response': nested, 'previous_response_id': 'other'}, True)
+        assert event(ws)['error']['code'] == 'previous_response_not_found' and len(Mock.turns) == 1
+        send_frame(ws, {'type': 'response.create', 'response': nested}, True)
+        assert event(ws)['response']['id'] == 'r1'
+        assert Mock.turns[-1][1] == dict(nested, model='good', type='response.create')
         create(ws, model='api-model', previous='r0')
         assert event(ws)['error']['code'] == 'previous_response_not_found'
-        assert len(Mock.turns) == 1
+        assert len(Mock.turns) == 2
         create(ws, model='api-model')
         assert event(ws)['response']['id'] == 'r0'
         assert Mock.gets[-1][0] == '/api/responses' and Mock.gets[-1][1]['Authorization'] == 'Bearer api-test'
@@ -233,8 +246,9 @@ def exercise(proxy, base):
     with proxy.socket('gateway') as ws:
         create(ws, 'scalar', 'group/gateway')
         answer = event(ws)
-        assert answer['status'] == 401 and answer['error']['message'] == 'denied', answer
+        assert answer == {'type': 'error', 'status': 401, 'error': 'denied'}, answer
         create(ws, 'telemetry', 'group/gateway')
+        assert event(ws) == {'type': 'codex.rate_limits'}
         assert event(ws)['response']['id'] == 'r1'
     print('PASS: auth, prefixes, API group, native over non-native default, converted routes declined, account change')
 
@@ -274,7 +288,7 @@ def exercise(proxy, base):
             start = time.monotonic()
             create(ws, action, model, f'r{position-1}' if position else None)
             decline(ws, reason)
-            if action == 'silent':
+            if reason == 'first_event_timeout':
                 elapsed = time.monotonic() - start
                 assert 4 <= elapsed <= 6.5, elapsed
                 print(f'PASS: silent turn {position+1} {elapsed:.3f}s')
@@ -283,13 +297,15 @@ def exercise(proxy, base):
                 create(ws, 'delta', model, f'r{position-1}')
                 assert event(ws)['error']['code'] == 'previous_response_not_found'
     failures = [('silent', 'first_event_timeout'), ('close', 'closed_before_event')]
-    failures += [(value, 'protocol_error') for value in ('bad', 'wrong', 'binary', 'protocol')]
+    failures += [(value, 'protocol_error') for value in ('bad', 'binary')]
+    failures += [('prelude-' + action, reason) for action, reason in failures]
+    failures.append(('prelude-heartbeats', 'first_event_timeout'))
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(loss, [(i, action, reason) for action, reason in failures for i in range(3)]))
-    print('PASS: 18 pre-event losses on first/second/third turn, parallel sessions, no usage on refusal')
+    print('PASS: 27 losses on first/second/third turn; telemetry discarded, no deadline extension or duplicate usage')
 
     for stage in ('created', 'text', 'tool'):
-        for loss_type in ('close', 'bad', 'protocol'):
+        for loss_type in ('close', 'bad', 'binary'):
             case = f'after-{stage}-{loss_type}'
             with proxy.socket(case) as ws:
                 create(ws, case, 'group/' + case)
@@ -297,12 +313,13 @@ def exercise(proxy, base):
                 assert event(ws)['error']['code'] == 'websocket_error'
                 assert len(proxy.records(case)) == 1
                 assert sum(a == case for a, _ in Mock.turns) == 1
-    for action in ('model', '401', '403', '429', 'envelope'):
+    for action in ('model', '401', '403', '429', 'envelope', 'protocol'):
         with proxy.socket('real-' + action) as ws:
             for pos in range(3):
                 create(ws, action, 'group/real-' + action, f'r{2*pos-1}' if pos else None)
                 answer = event(ws)
-                assert (answer.get('response') or answer)['error']['code'] == ('model_not_found' if action == 'model' else 'denied'), answer
+                code = {'model': 'model_not_found', 'protocol': 'protocol_error'}.get(action, 'denied')
+                assert (answer.get('response') or answer)['error']['code'] == code, answer
                 if pos < 2:
                     create(ws, 'ok', 'group/real-' + action)
                     assert event(ws)['response']['id'] == f'r{2*pos+1}'
@@ -316,13 +333,15 @@ def exercise(proxy, base):
         assert Mock.upgrade_cancelled.wait(2) and event(ws)['error']['code'] == 'response_cancelled'
         assert int(proxy.records('cancel-upgrade')[0]['status']) == 499
     with proxy.socket('cancel') as ws:
-        create(ws, 'hold', 'group/hold')
+        create(ws, 'prelude-hold', 'group/hold')
         assert Mock.holding.wait(2)
         create(ws, 'concurrent', 'group/hold')
         assert event(ws)['error']['code'] == 'response_in_progress'
         send_frame(ws, {'type': 'response.cancel'}, True)
         assert event(ws)['error']['code'] == 'response_cancelled' and Mock.cancelled.wait(2)
         assert int(proxy.records('cancel')[0]['status']) == 499
+        create(ws, 'fresh', 'group/hold')
+        assert event(ws)['response']['id'] == 'r0'
     with proxy.socket('change') as ws:
         create(ws, model='group/change')
         assert event(ws)['response']['id'] == 'r0'

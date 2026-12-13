@@ -29,7 +29,19 @@ uses the configured HTTP(S) API prefix with WS(S) and `/responses`, the selected
 credential, custom headers, outbound proxy and provider-specific adaptations.
 For example, OpenCode Go gets `x-opencode-session`, and Grok gets the same
 tool schema correction as on POST. The stream consists of JSON text events, not
-SSE lines. Only a valid first event establishes a working turn, not a 101 or ping.
+SSE lines. Only a known Responses lifecycle, output or error event establishes
+a turn, not a 101, a ping or a vendor event.
+
+For example, Codex normally sends `codex.rate_limits`, `codex.response.metadata`,
+then `response.created`. The proxy holds the first two messages until the third
+arrives, then sends **all three** in wire order with their original bytes. JSON
+keepalives and other unknown events are handled the same way. They neither prove
+support nor restart the deadline. A declined turn discards the held messages.
+Once accepted, events such as `response.metadata`, `responsesapi.websocket_timing`
+and future extensions pass through immediately. Until acceptance, the buffer is
+bounded by the message limit including per-frame overhead; excess is a local
+413 `BODY_LIMIT`, not permission to resend. Codex sockets preserve the signed
+reasoning and compaction window by default, even on a fresh proxy.
 
 In **API Access → Codex or Multi-Protocol → Advanced settings → Connection and
 routing**, choose **Group Responses transport**. In YAML set `responses-transport`
@@ -83,12 +95,16 @@ declined turn is shaped like this (the ID is an opaque string):
 4. Remember missing support briefly per endpoint **and model**, then probe
    again with a full turn. The proxy keeps at most 256 endpoint/model hints:
    negative for 30 seconds or 3 seconds after recent success. A live incremental
-   connection is not displaced by a negative hint from another session.
+   connection is not displaced by a negative hint from another session. Codex
+   accounts bypass these hints entirely: a failed turn cannot suppress the next
+   WebSocket attempt on the shared service.
 
 Immediate reasons include `configured_http`, `non_responses`, `http_executor`,
 `upgrade_<status>` (e.g. 404, 405, 426 or 503), `connect_failed`,
-`closed_before_event` and `protocol_error` (including invalid JSON, binary or
-non-Responses frames). A cached result is prefixed `cached_`. The upgrade and
+`closed_before_event` and `protocol_error` (unparseable data or a binary frame,
+not an unfamiliar JSON event type). An upstream JSON `error` with code
+`protocol_error` is itself a real error and is forwarded as sent. A cached
+result is prefixed `cached_`. The upgrade and
 first event share a five-second wait per attempt (`upgrade_timeout` or
 `first_event_timeout`); allow for this and network latency in client deadlines.
 
@@ -99,6 +115,15 @@ may produce `websocket_error` (502) or a close, never a fallback signal.
 evidence of missing WebSocket support. An accepted but silent upstream may have
 received the request: the proxy can ensure single local accounting, not that
 the provider did no work before disconnecting.
+
+Clients predating the `websocket_not_supported` contract see a 400 error
+**inside** a successful upgrade, not a failed GET. They cannot automatically
+recover from a decline. This can affect a previously working slow first event,
+a 5xx upgrade that previously found another credential, or an endpoint that
+only worked because the old proxy tried WebSocket despite its configured
+protocol. For these clients force HTTP **on the client**, not the proxy group,
+or upgrade the client. Existing `previous_response_not_found` and connection
+limit handling still apply separately.
 
 ## Continuity and errors
 
@@ -129,3 +154,7 @@ After packaging, run `python scripts/responses_websocket_test.py`,
 `python scripts/websocket_integration_test.py` and `python scripts/protocol_matrix_test.py`
 against isolated local peers. `frontend/tests/multi-protocol-web.cjs` checks
 the packaged web settings and the matched HTTP resend in Request Detail.
+To compare a previous JAR with the same synthetic Codex event sequences, run
+`PROXY_JAR=/path/to/old.jar python scripts/websocket_integration_test.py codex_wire`
+and compare its frame digest with the default JAR. Each run checks individual
+frame payloads, request fields, stored response captures and usage.

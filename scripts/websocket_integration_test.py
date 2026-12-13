@@ -16,6 +16,7 @@ import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from codex_websocket_fixtures import COMPACTION, PRELUDE, REASONING, sequences
 from oauth_integration_test import free_port
 
 
@@ -99,6 +100,8 @@ def completed(stream):
 
 def run():
     root = Path(__file__).resolve().parents[1]
+    fixtures = sequences(USAGE)
+    requests = []
     attempts, turns, refreshes, http, errors = [], [], [], [], []
     waiting, cancelled, slow, slow_cancelled = (threading.Event() for _ in range(4))
 
@@ -182,8 +185,22 @@ def run():
                     return
                 assert opcode == 1
                 body = json.loads(payload)
+                if scenario == 'wire':
+                    requests.append(body)
+                    for line in fixtures[body.get('response', body)['instructions']]:
+                        send_frame(self.wfile, line)
+                    continue
                 value = body.get('input', '')
                 turns.append((connection, len(value), body.get('previous_response_id')))
+                if scenario == 'codex-prelude':
+                    for line in PRELUDE:
+                        send_frame(self.wfile, line)
+                    if value == 'malformed':
+                        send_frame(self.wfile, b'{bad')
+                        continue
+                    if value == 'telemetry-only':
+                        self.rfile.read(1)
+                        return
                 if value == 'drop':
                     return
                 if value == 'after-text-silent':
@@ -238,7 +255,7 @@ def run():
     auth = data/'oauth'
     auth.mkdir()
     pooled = ['pool429', 'pool503', 'retry-event', 'partial', 'pinned']
-    for name, models in [('main', ['normal', 'limited', 'error', 'failed', 'drop'] + pooled), ('backup', pooled),
+    for name, models in [('main', ['normal', 'limited', 'error', 'failed', 'drop', 'gpt-6.3-astra'] + pooled), ('backup', pooled),
                          ('renew', ['refresh']), ('renew-event', ['refresh-event']), ('denied', ['denied'])]:
         (auth/f'{name}.json').write_text(json.dumps({'type': 'codex', 'access_token': 'fake-' + name,
             'account_id': 'account-' + name, 'models': models, 'refresh_token': 'fake-refresh',
@@ -272,6 +289,57 @@ def run():
         with sqlite3.connect(data/'proxy.db') as db:
             rows = db.execute('SELECT summary FROM requests WHERE json_extract(body,\'$.requestHeaders."x-test-case"\')=? ORDER BY rowid', (case,))
             return [json.loads(row[0]) for row in rows]
+
+    def codex_wire():
+        digest = hashlib.sha256()
+        count = 0
+        with connect('wire') as stream:
+            for name, expected in fixtures.items():
+                body = {'model': 'gpt-6.3-astra', 'instructions': name, 'store': False, 'input': 'example'}
+                if name == 'compaction':
+                    # A restored signed window may include ids the proxy has never seen.
+                    body.update(input=[{**REASONING, 'id': 'restored'}, COMPACTION], generate=True, stream=False,
+                                prompt_cache_retention='24h', safety_identifier='example')
+                if name == 'extension':
+                    body = {'response': body}
+                body['type'] = 'response.create'
+                if name in ('reasoning-tool', 'tool'):
+                    body['previous_response_id'] = 'example'
+                send_frame(stream, body, True)
+                for index, line in enumerate(expected):
+                    opcode, raw = frame(stream)
+                    assert (opcode, raw) == (1, line), (name, index, json.loads(line)['type'], raw[:250])
+                    digest.update(struct.pack('!I', len(raw)) + raw)
+                    count += 1
+                assert requests[-1] == body, name
+                if name == 'limit':
+                    create(stream, 'delta', 'gpt-6.3-astra', 'example')
+                    assert event(stream)['error']['code'] == 'previous_response_not_found'
+        with sqlite3.connect(data/'proxy.db') as db:
+            rows = [json.loads(row[0]) for row in db.execute(
+                '''SELECT body FROM requests WHERE json_extract(body,'$.requestHeaders."x-test-case"')='wire' ORDER BY rowid''')]
+        assert len(rows) == len(fixtures)
+        for row, expected in zip(rows, fixtures.values()):
+            capture = ''.join('data: ' + line.decode() + '\n\n' for line in expected)
+            assert row['responseBody'] == row['upstreamResponseBody'] == capture
+            if json.loads(expected[-1])['type'] in ('response.completed', 'response.incomplete'):
+                assert [int(row[k]) for k in ('inputTokens', 'outputTokens', 'cachedTokens')] == [3, 5, 2]
+        print('Codex wire:', len(fixtures), 'turns,', count, 'frames, sha256:', digest.hexdigest())
+
+    def codex_prelude():
+        # No capability cache may turn a transient failure into a Codex-wide outage.
+        for action, reason in [('malformed', 'protocol_error'), ('drop', 'closed_before_event'),
+                               ('telemetry-only', 'first_event_timeout')]:
+            with connect('codex-prelude') as stream:
+                create(stream, action, 'gpt-6.3-astra')
+                failure = event(stream)
+                assert failure['error']['code'] == 'websocket_not_supported' and failure['error']['reason'] == reason, failure
+            with connect('codex-prelude') as stream:
+                create(stream, 'fresh', 'gpt-6.3-astra')
+                for line in PRELUDE:
+                    assert frame(stream) == (1, line)
+                completed(stream)
+        assert len(records('codex-prelude')) == 3
 
     def basic():
         with connect('invalid', valid=False):
@@ -429,8 +497,9 @@ def run():
             assert frame(stream)[0] == 8
             assert stream.read(1) == b''
 
-    tests = [basic, headers, large, refresh, rejected, failover, continuity, terminal, passthrough, disconnect, idle]
-    args = ['java', '-jar', str(root/'target/java-llm-proxy-1.0.0.jar'), '--server.address=127.0.0.1',
+    tests = [codex_wire, codex_prelude, basic, headers, large, refresh, rejected, failover, continuity, terminal, passthrough, disconnect, idle]
+    jar = Path(os.environ.get('PROXY_JAR', root/'target/java-llm-proxy-1.0.0.jar')).resolve()
+    args = ['java', '-jar', str(jar), '--server.address=127.0.0.1',
             f'--server.port={port}', f'--proxy.data-dir={data}',
             f'--proxy.config={data}/config.yaml', f'--proxy.auth-dir={auth}', '--proxy.management-token=ws-admin',
             '--proxy.api-key=ws-client', '--proxy.websocket.idle-timeout-seconds=2', '--proxy.outbound-proxy=direct',
