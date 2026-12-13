@@ -199,6 +199,8 @@ public class ProxyService {
     payload = hooks.thinking(payload, provider, selection.model());
     OAuthTransportService oauthTransport = Aop.get(OAuthTransportService.class);
     Kv outboundPayload = oauthTransport.payload(provider, payload, selection.model(), endpoint);
+    boolean openCodeGo = OpenCodeGoService.supports(provider, endpoint);
+    if (openCodeGo) { OpenCodeGoService.prepareTools(outboundPayload); }
     boolean codexCompaction = CodexCompactionService.supports(provider, endpoint);
     Object compactInput = codexCompaction ? outboundPayload.get("input") : null;
     if (codexCompaction) {
@@ -473,6 +475,9 @@ public class ProxyService {
     }
     try (upstream) {
       byte[] bytes = upstream.body() == null ? new byte[0] : upstream.body().bytes();
+      if (openCodeGo && upstream.code() == 400 && contentType.contains("json")) {
+        bytes = OpenCodeGoService.modelError(bytes, record.model);
+      }
       if (contentType.contains("json")) {
         Aop.get(ProtocolFormatService.class).usage(record, new String(bytes, StandardCharsets.UTF_8));
       }

@@ -47,6 +47,22 @@ run `python scripts/protocol_matrix_test.py` for the local HTTP conversion matri
 The management config node is `api-keys/multi-protocol`. Runtime provider JSON
 uses `protocolEndpoints`, with `protocol` and `baseUrl` holding the default.
 
+## OpenCode Go via Responses
+
+In **API Access → Multi-Protocol → Add API Key**, name the service **OpenCode Go**,
+select **OpenAI Responses** only and set its Base URL to
+`https://opencode.ai/inference/go/openai/v1`. Enter the Go key in the key field.
+Add `deepseek-v4.1-flash`, `gpt-6-luna`, `gpt-5.6-luna` and `grok-4.7` manually.
+In advanced settings set the prefix to `opencode-go` and check **Require this
+prefix for this service** (`force-model-prefix: true` on this group). A prefix
+alone still accepts bare names unless globally enforced.
+
+Use the proxy's `/v1` base URL and client key in dcl, with `api: openai-responses`
+and model ID `opencode-go/deepseek-v4.1-flash`, for example. The proxy strips
+the prefix and forwards `x-dcl-session-id` as the required `x-opencode-session`.
+Do not configure a fixed session header. Flash works over Responses even though
+the Go catalog lists only Chat Completions for it.
+
 ## Verification
 
 - 202 Java tests, 85 focused frontend tests and 13 Rust management tests passed.
@@ -65,6 +81,7 @@ uses `protocolEndpoints`, with `protocol` and `baseUrl` holding the default.
   WebView debugging connection became available. The reproduction is
   `frontend/tests/multi-protocol-tauri.cjs`.
 
-No installed files were replaced. This feature needs both a rebuilt desktop
-frontend and backend when manually updating; replacing only the JAR does not
-add the new UI.
+For the web console, build the frontend before packaging the JAR. With Playwright
+and Chromium available, run `npm run test:ui:multi-protocol-web` from `frontend/`
+to test the packaged page and management API over non-localhost HTTP. Desktop
+updates also require rebuilding the desktop frontend.
