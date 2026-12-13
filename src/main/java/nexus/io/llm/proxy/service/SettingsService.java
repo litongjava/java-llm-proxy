@@ -155,6 +155,12 @@ public class SettingsService {
 
   public Selection select(String requestedModel, String protocol, String forcedProvider, String authId, String session,
       Set<String> excluded, String tool) {
+    return select(requestedModel, protocol, forcedProvider, authId, session, excluded, tool, null);
+  }
+
+  // Revalidate an open socket against the current config, aliases, prefix rules and available native routes.
+  Selection select(String requestedModel, String protocol, String forcedProvider, String authId, String session,
+      Set<String> excluded, String tool, String preferred) {
     refreshDesktop();
     String model = requestedModel;
     String providerId = null;
@@ -188,7 +194,10 @@ public class SettingsService {
     if (!nativeCandidates.isEmpty()) {
       candidates = nativeCandidates;
     }
-    Provider chosen = Aop.get(RoutingService.class).pickSession(candidates, model, current.routing, session);
+    RoutingService routing = Aop.get(RoutingService.class);
+    Provider chosen = preferred == null ? null : candidates.stream().filter(p -> preferred.equals(p.id)
+        && routing.available(p, models.resolve(p, resolved, tool))).findFirst().orElse(null);
+    if (chosen == null) { chosen = routing.pickSession(candidates, model, current.routing, session); }
     return new Selection(Aop.get(CredentialProviderService.class).authorize(chosen),
         models.resolve(chosen, model, tool), effort);
   }

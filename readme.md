@@ -89,7 +89,7 @@ java -jar target/java-llm-proxy-1.0.0.jar --server.resources.static-locations=fi
 - Provider、API Key、模型别名、YAML 配置读取/保存、配置子树修改和热加载。
 - OpenAI、Anthropic、Gemini、Responses 请求；同协议保留扩展字段，跨协议转换系统提示词、消息、图片、工具调用和结果。
 - 普通响应及逐事件 SSE 转换，Token 统计独立于正文捕获开关。
-- Responses 与 Realtime WebSocket 双向连接；Realtime 支持上游主动发送会话事件。
+- [Responses WebSocket](docs/responses-websocket.md) 支持所有原生 Responses 提供方。客户端与上游始终同为 WebSocket 或同为 HTTP。组配置 `responses-transport` 可选 `auto`（默认）或 `http`；若首个事件返回 `websocket_not_supported`，由客户端通过 HTTP 完整重发一次。Realtime 支持上游主动发送会话事件。
 - 原生图片编辑文件上传、视频创建/编辑/扩展/查询/内容、TTS 二进制响应、Gemini Interactions。视频任务保存创建时的凭据绑定，查询按客户端密钥隔离。
 - OAuth 授权码与设备码流程、PKCE、状态校验、取消、有效期、回调防重放、刷新和凭证原子保存。内置提供方为 Codex、Claude、Antigravity、Kimi、Kimi AI、xAI、Meta、Devin；Vertex 支持服务账号导入及 JWT 换取 Token。
 - 凭证导入、下载、字段编辑、启停、删除、批量刷新；模型目录、模型排除、优先级、权重和冷却重置。
@@ -104,7 +104,7 @@ java -jar target/java-llm-proxy-1.0.0.jar --server.resources.static-locations=fi
 
 Codex 的 Responses、原生压缩、图片接口和模型来源字段见 [Codex 原生接口](docs/codex-native-endpoints.md)。
 
-在原 Usage 页面点击请求即可打开 Request Detail，查看客户端请求头/正文、上游请求头/正文、上游响应头/正文以及最终响应头/正文。格式化按钮识别协议并提取提示词与响应，各部分均可复制。认证头在持久化前脱敏；正文受捕获开关及大小上限控制。
+在原 Usage 页面点击请求即可打开 Request Detail，查看两端的传输方式、已关联的 HTTP 回退原因、客户端请求头/正文、上游请求头/正文、上游响应头/正文以及最终响应头/正文。格式化按钮识别协议并提取提示词与响应，各部分均可复制。认证头在持久化前脱敏；正文受捕获开关及大小上限控制。
 
 ## 配置
 
@@ -165,6 +165,7 @@ python scripts/oauth_integration_test.py
 python scripts/plugin_integration_test.py
 python scripts/protocol_matrix_test.py
 python scripts/websocket_integration_test.py
+python scripts/responses_websocket_test.py
 python scripts/native_endpoint_test.py
 cd frontend
 npm.cmd run build

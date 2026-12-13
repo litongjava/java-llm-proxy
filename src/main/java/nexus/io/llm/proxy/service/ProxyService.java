@@ -29,6 +29,7 @@ import nexus.io.tio.utils.json.JsonUtils;
 import nexus.io.tio.utils.snowflake.SnowflakeIdUtils;
 import nexus.io.tio.utils.validator.ParameterValidator;
 import okhttp3.MediaType;
+import okhttp3.Headers;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -76,26 +77,21 @@ public class ProxyService {
     ProxySettings settings = settingsService.snapshot();
     String body = settings.sensitiveWords.isEmpty() ? request.getBodyString()
         : JsonUtils.toJsonWithLongAsNumber(payload);
-    for (String word : settings.sensitiveWords) {
-      ParameterValidator.require(word.isBlank() || !body.contains(word), "Request contains a blocked phrase");
-    }
-    String session = request.getHeader("x-session-id");
-    if (session == null) {
-      session = request.getHeader("session_id");
-    }
-    if (session == null) {
-      session = ProxyJson.object(payload.get("metadata")).getStr("session_id");
-    }
-    // Reasoning ownership is tracked per conversation; every client family spells the header
-    // differently, and a missing key only makes us strip foreign state, never replay it.
-    String issuerSession = firstNonBlank(request.getHeader("x-session-id"), request.getHeader("session-id"),
-        request.getHeader("session_id"), request.getHeader("x-dcl-session-id"),
-        request.getHeader("x-opencode-session"), session);
+    checkBody(settings, body);
+    String session = session(request, payload);
+    String issuerSession = issuerSession(request, session);
     PluginHookService hooks = Aop.get(PluginHookService.class);
     RequestRecord record = new RequestRecord();
     record.id = retry.requestId;
     record.timestamp = retry.startedAt;
     record.method = "POST";
+    record.upstreamTransport = "http";
+    if ("responses".equals(protocol) && "/responses".equals(endpoint)) {
+      if (retry.next == null) {
+        retry.fallbackReason = ResponsesWebSocketSupport.INSTANCE.consume(request, model, issuerSession);
+      }
+      record.fallbackReason = retry.fallbackReason;
+    }
     record.path = request.getRequestURI();
     record.protocol = protocol;
     record.model = model;
@@ -140,10 +136,7 @@ public class ProxyService {
         : route.executor() == null
             ? settingsService.select(route.model(), protocol, route.provider(), null, session, Set.of(), retry.tool)
             : new SettingsService.Selection(route.executor(), route.model(), null);
-    Provider selectedProvider = selection.provider();
-    Provider provider = selectedProvider.protocolEndpoints != null && !selectedProvider.protocolEndpoints.isEmpty()
-        ? Aop.get(MultiProtocolService.class).resolve(selectedProvider, protocol)
-        : Aop.get(DeepSeekTransportService.class).nativeProvider(selectedProvider, protocol, endpoint);
+    Provider provider = resolve(selection.provider(), protocol, endpoint);
     record.provider = provider.name;
     record.model = selection.model();
     String upstreamProtocol = provider.protocol;
@@ -177,30 +170,9 @@ public class ProxyService {
       record.requestBody = truncate(originalBody, captureLimit);
       record.requestTruncated = record.requestBody.length() < originalBody.length();
     }
-    if (!"gemini".equals(upstreamProtocol)) {
-      payload.set("model", selection.model());
-    }
-    if (selection.reasoningEffort() != null && !selection.reasoningEffort().isBlank()) {
-      payload.set("reasoning_effort", selection.reasoningEffort());
-    }
-    Kv effectivePayload = payload;
-    settings.payloadDefaults.forEach((key, value) -> effectivePayload.putIfAbsent(key, value));
-    payload.putAll(settings.payloadOverrides);
-    settings.payloadRemove.forEach(payload::remove);
-    payload = Aop.get(PayloadRuleService.class).apply(payload, selection.model(),
-        provider.upstreamType == null ? upstreamProtocol : provider.upstreamType, protocol,
-        Kv.create().set(request.getHeaders()));
-    payload = Aop.get(PayloadRuleService.class).applyRules(payload,
-        ProxyJson.object(Aop.get(ToolScopeService.class).config(retry.tool).get("payload")), model,
-        provider.upstreamType == null ? upstreamProtocol : provider.upstreamType, protocol, record.requestHeaders);
-    if (record.stream && "openai".equals(upstreamProtocol) && "/chat/completions".equals(endpoint)) {
-      payload.set("stream_options", ProxyJson.object(payload.get("stream_options")).set("include_usage", true));
-    }
-    payload = hooks.thinking(payload, provider, selection.model());
     OAuthTransportService oauthTransport = Aop.get(OAuthTransportService.class);
-    Kv outboundPayload = oauthTransport.payload(provider, payload, selection.model(), endpoint);
+    Kv outboundPayload = adapt(request, payload, settings, selection, provider, record, endpoint, retry.tool);
     boolean openCodeGo = OpenCodeGoService.supports(provider, endpoint);
-    if (openCodeGo) { OpenCodeGoService.prepareTools(outboundPayload); }
     boolean codexCompaction = CodexCompactionService.supports(provider, endpoint);
     Object compactInput = codexCompaction ? outboundPayload.get("input") : null;
     if (codexCompaction) {
@@ -219,42 +191,7 @@ public class ProxyService {
     url = oauthTransport.url(provider, url, endpoint, record.stream);
     Request.Builder builder = new Request.Builder().url(url)
         .post(RequestBody.create(upstreamBody, MediaType.get("application/json")));
-    before.request().headers().forEach(header -> {
-      String name = header.getFirst();
-      String value = header.getSecond();
-      if (!HeaderService.transport(name) && !HeaderService.secret(name) && !name.equalsIgnoreCase("accept-encoding")
-          && !name.equalsIgnoreCase("origin") && !name.equalsIgnoreCase("referer")) {
-        builder.header(name, value);
-      }
-    });
-    if (provider.apiKey != null && !provider.apiKey.isBlank()) {
-      if ("oauth".equals(provider.authType)) {
-        builder.header("Authorization", "Bearer " + provider.apiKey);
-        if ("claude".equals(provider.upstreamType)) {
-          builder.header("anthropic-beta", "oauth-2025-04-20");
-        }
-      } else if ("anthropic".equals(upstreamProtocol)) {
-        builder.header("x-api-key", provider.apiKey);
-      } else if ("gemini".equals(upstreamProtocol)) {
-        builder.header("x-goog-api-key", provider.apiKey);
-      } else {
-        builder.header("Authorization", "Bearer " + provider.apiKey);
-      }
-    }
-    if ("anthropic".equals(upstreamProtocol) && request.getHeader("anthropic-version") == null) {
-      builder.header("anthropic-version", "2023-06-01");
-    }
-    if (provider.headers != null) {
-      provider.headers.forEach((name, value) -> {
-        if (!HeaderService.transport(name.toString())) {
-          String configured = String.valueOf(value);
-          String actual = configured.startsWith("$") ? request.getHeader(configured.substring(1)) : configured;
-          if (actual != null) {
-            builder.header(name.toString(), actual);
-          }
-        }
-      });
-    }
+    headers(request, before.request().headers(), builder, provider);
     oauthTransport.httpHeaders(provider, builder);
     PluginHookService.Prepared prepared = hooks.request(builder.build(), upstreamBody, record, provider);
     String executedPayload;
@@ -299,8 +236,7 @@ public class ProxyService {
       NativePlugin executor = provider.upstreamType == null ? null
           : Aop.get(PluginService.class).provider(provider.upstreamType, true);
       ManagementHttpService transport = Aop.get(ManagementHttpService.class);
-      String proxyUrl = ProxyJson.text(provider.metadata, "proxy_url",
-          ProxyJson.text(provider.metadata, "proxy-url", transport.configuredProxy()));
+      String proxyUrl = proxyUrl(provider);
       OkHttpClient outbound = UpstreamLifecycle.client(
           proxyUrl.isBlank() ? client
               : transport.client(proxyUrl, 0).newBuilder().readTimeout(0, TimeUnit.SECONDS).build(),
@@ -528,6 +464,90 @@ public class ProxyService {
     return response;
   }
 
+  static void checkBody(ProxySettings settings, String body) {
+    for (String word : settings.sensitiveWords) {
+      ParameterValidator.require(word.isBlank() || !body.contains(word), "Request contains a blocked phrase");
+    }
+  }
+
+  static String session(HttpRequest request, Kv payload) {
+    return firstNonBlank(request.getHeader("x-session-id"), request.getHeader("session_id"),
+        ProxyJson.object(payload.get("metadata")).getStr("session_id"));
+  }
+
+  static String issuerSession(HttpRequest request, String session) {
+    return firstNonBlank(request.getHeader("x-session-id"), request.getHeader("session-id"),
+        request.getHeader("session_id"), request.getHeader("x-dcl-session-id"), request.getHeader("x-opencode-session"), session);
+  }
+
+  static Provider resolve(Provider selected, String protocol, String endpoint) {
+    return selected.protocolEndpoints != null && !selected.protocolEndpoints.isEmpty()
+        ? Aop.get(MultiProtocolService.class).resolve(selected, protocol)
+        : Aop.get(DeepSeekTransportService.class).nativeProvider(selected, protocol, endpoint);
+  }
+
+  static String proxyUrl(Provider provider) {
+    return ProxyJson.text(provider.metadata, "proxy_url", ProxyJson.text(provider.metadata, "proxy-url",
+        Aop.get(ManagementHttpService.class).configuredProxy()));
+  }
+
+  static Kv adapt(HttpRequest request, Kv payload, ProxySettings settings, SettingsService.Selection selection,
+      Provider provider, RequestRecord record, String endpoint, String tool) throws Exception {
+    String target = provider.upstreamType == null ? provider.protocol : provider.upstreamType;
+    if (!"gemini".equals(provider.protocol)) { payload.set("model", selection.model()); }
+    if (selection.reasoningEffort() != null && !selection.reasoningEffort().isBlank()) {
+      payload.set("reasoning_effort", selection.reasoningEffort());
+    }
+    settings.payloadDefaults.forEach(payload::putIfAbsent);
+    payload.putAll(settings.payloadOverrides);
+    settings.payloadRemove.forEach(payload::remove);
+    PayloadRuleService rules = Aop.get(PayloadRuleService.class);
+    payload = rules.apply(payload, selection.model(), target, record.protocol, Kv.create().set(request.getHeaders()));
+    payload = rules.applyRules(payload, ProxyJson.object(Aop.get(ToolScopeService.class).config(tool).get("payload")),
+        record.requestedModel, target, record.protocol, record.requestHeaders);
+    if (record.stream && "openai".equals(provider.protocol) && "/chat/completions".equals(endpoint)) {
+      payload.set("stream_options", ProxyJson.object(payload.get("stream_options")).set("include_usage", true));
+    }
+    payload = Aop.get(PluginHookService.class).thinking(payload, provider, selection.model());
+    payload = Aop.get(OAuthTransportService.class).payload(provider, payload, selection.model(), endpoint,
+        "websocket".equals(record.transport));
+    if (OpenCodeGoService.supports(provider, endpoint)) { OpenCodeGoService.prepareTools(payload); }
+    return payload;
+  }
+
+  static void headers(HttpRequest request, Headers headers, Request.Builder builder, Provider provider) {
+    headers.forEach(header -> {
+      String name = header.getFirst();
+      if (!HeaderService.transport(name) && !HeaderService.secret(name) && !name.equalsIgnoreCase(ResponsesWebSocketSupport.FALLBACK_HEADER)
+          && !name.equalsIgnoreCase("accept-encoding")
+          && !name.equalsIgnoreCase("origin") && !name.equalsIgnoreCase("referer")) {
+        builder.header(name, header.getSecond());
+      }
+    });
+    if (provider.apiKey != null && !provider.apiKey.isBlank()) {
+      if ("oauth".equals(provider.authType)) {
+        builder.header("Authorization", "Bearer " + provider.apiKey);
+        if ("claude".equals(provider.upstreamType)) { builder.header("anthropic-beta", "oauth-2025-04-20"); }
+      } else if ("anthropic".equals(provider.protocol)) {
+        builder.header("x-api-key", provider.apiKey);
+      } else if ("gemini".equals(provider.protocol)) {
+        builder.header("x-goog-api-key", provider.apiKey);
+      } else { builder.header("Authorization", "Bearer " + provider.apiKey); }
+    }
+    if ("anthropic".equals(provider.protocol) && request.getHeader("anthropic-version") == null) {
+      builder.header("anthropic-version", "2023-06-01");
+    }
+    if (provider.headers != null) {
+      provider.headers.forEach((name, value) -> {
+        if (!HeaderService.transport(name.toString())) {
+          String configured = String.valueOf(value);
+          String actual = configured.startsWith("$") ? request.getHeader(configured.substring(1).toLowerCase(java.util.Locale.ROOT)) : configured;
+          if (actual != null) { builder.header(name.toString(), actual); }
+        }
+      });
+    }
+  }
+
   void stream(ChannelContext downstream, String originalBody, HttpResponse response, Response upstream,
       RequestRecord record, Provider provider, ProxySettings settings, int limit, String upstreamBody,
       PluginHookService.StreamHooks streamHooks) {
@@ -639,6 +659,8 @@ public class ProxyService {
 
   void finish(RequestRecord record, Provider provider, ProxySettings settings) {
     record.durationMs = System.currentTimeMillis() - record.timestamp;
+    LOG.info("Request {} status={} client={} upstream={} fallback={}", record.id, record.status,
+        record.transport, record.upstreamTransport, record.fallbackReason);
     record.cost = (record.inputTokens * provider.inputPrice + record.outputTokens * provider.outputPrice) / 1000000;
     try {
       Aop.get(StorageService.class).record(record);

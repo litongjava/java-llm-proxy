@@ -92,6 +92,10 @@ export function appendProviderEntry(groups: ProviderRecord[], section: string, r
   const group: ProviderRecord = { name: `${family}-${suffix}` };
   if (own(key, 'base-url')) group['base-url'] = key['base-url'];
   delete key['base-url'];
+  if (own(key, 'responses-transport')) {
+    group['responses-transport'] = key['responses-transport'];
+    delete key['responses-transport'];
+  }
   group.keys = [key];
   return [...next, group];
 }
@@ -129,7 +133,7 @@ export function updateProviderEntry(
   }
   const keys = group.keys as ProviderRecord[];
   const key = keys[keyIndex];
-  for (const field of fields.filter((field) => field !== 'base-url')) {
+  for (const field of fields.filter((field) => field !== 'base-url' && field !== 'responses-transport')) {
     if (own(updated, field)) key[field] = structuredClone(updated[field]);
     else {
       const empty = group[field] == null ? undefined : emptyOverride(field);
@@ -137,8 +141,8 @@ export function updateProviderEntry(
       else delete key[field];
     }
   }
+  let destination = group;
   if (fields.includes('base-url')) {
-    let destination = group;
     if (keys.length > 1) {
       destination = { ...structuredClone(group), name: fragmentName(group, namesIn(next)), keys: [key] };
       keys.splice(keyIndex, 1);
@@ -146,6 +150,10 @@ export function updateProviderEntry(
     }
     if (own(updated, 'base-url')) destination['base-url'] = structuredClone(updated['base-url']);
     else delete destination['base-url'];
+  }
+  if (fields.includes('responses-transport')) {
+    if (own(updated, 'responses-transport')) destination['responses-transport'] = updated['responses-transport'];
+    else delete destination['responses-transport'];
   }
   return next;
 }

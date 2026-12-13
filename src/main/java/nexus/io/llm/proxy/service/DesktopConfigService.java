@@ -182,6 +182,13 @@ public class DesktopConfigService {
   }
 
   private void write(Kv config) {
+    for (Object groups : object(config.get("api-keys")).values()) {
+      for (Object entry : list(groups)) {
+        Object transport = object(entry).get("responses-transport");
+        BusinessException.require(transport == null || "auto".equals(transport) || "http".equals(transport),
+            400, "INVALID_CONFIG", "responses-transport must be auto or http");
+      }
+    }
     for (Object value : list(object(config.get("api-keys")).get("multi-protocol"))) {
       Kv group = object(value);
       List<?> keys = list(group.get("keys"));
@@ -254,7 +261,7 @@ public class DesktopConfigService {
           for (Object keyValue : keys) {
             Kv effective = object(JsonUtils.parseToMap(JsonUtils.toJson(group), String.class, Object.class));
             object(keyValue).forEach((key, value) -> {
-              if (value != null) {
+              if (value != null && !"responses-transport".equals(key)) {
                 effective.put(key, value);
               }
             });

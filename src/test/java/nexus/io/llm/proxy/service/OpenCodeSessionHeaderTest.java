@@ -36,6 +36,18 @@ public class OpenCodeSessionHeaderTest {
   }
 
   @Test
+  public void mapsSessionOnUpgradeAndRetainsCustomHeaders() {
+    Request.Builder builder = new Request.Builder().url("https://opencode.ai/inference/go/openai/v1/responses")
+        .header("X-Dcl-Session-Id", "session-b").header("X-Shared", "group").header("Sec-WebSocket-Key", "client");
+    new OAuthTransportService().websocketHeaders(new Provider(), builder, false);
+    Request socket = builder.build();
+    assertEquals("session-b", socket.header("x-opencode-session"));
+    assertEquals("group", socket.header("x-shared"));
+    assertNull(socket.header("x-dcl-session-id"));
+    assertNull(socket.header("sec-websocket-key"));
+  }
+
+  @Test
   public void leavesOtherUpstreamsUnchanged() {
     Request request = forward("opencode.ai.example.com", "session-a", null);
     assertEquals("session-a", request.header("x-dcl-session-id"));

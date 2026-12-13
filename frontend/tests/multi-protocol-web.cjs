@@ -5,13 +5,14 @@ const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs');
 const net = require('node:net');
+const http = require('node:http');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const root = path.resolve(__dirname, '../..');
 const jar = process.env.PROXY_JAR || path.join(root, 'target/java-llm-proxy-1.0.0.jar');
 
-async function exercise(browser, url, locale) {
+async function exercise(browser, url, locale, upstream) {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -56,7 +57,18 @@ async function exercise(browser, url, locale) {
   await dialog.getByLabel('OpenAI Responses', { exact: true }).check();
   await save();
   await alert.filter({ hasText: /Base URL/ }).waitFor();
-  await dialog.getByLabel('OpenAI Responses Base URL', { exact: true }).fill('https://gateway.example/v1');
+  await dialog.getByLabel('OpenAI Responses Base URL', { exact: true }).fill(upstream);
+  const transport = dialog.locator('select[aria-label*="Responses"]');
+  const showAdvanced = async () => {
+    if (!(await transport.isVisible())) await dialog.locator('.provider-advanced-settings > summary').click();
+  };
+  await showAdvanced();
+  assert.equal(await transport.inputValue(), 'auto');
+  await transport.selectOption('http');
+  if (locale === 'en') {
+    await transport.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: path.join(root, 'temp/responses-group.png') });
+  }
   const configPath = '**/config/api-keys/multi-protocol';
   const failWrite = route => route.request().method() === 'POST'
     ? route.fulfill({ status: 500, json: { error: 'Test write rejected' } }) : route.continue();
@@ -74,6 +86,37 @@ async function exercise(browser, url, locale) {
   await add('.api-access-heading-tools');
   await close();
   await row.locator('.provider-row-actions button.quiet').click();
+  assert.equal(await transport.inputValue(), 'http');
+  if (locale === 'en') {
+    await close();
+    // Only the browser resends. The HTTP record should carry the refusal diagnostic.
+    const id = await page.evaluate(async () => {
+      const socket = new WebSocket(`ws://${location.host}/v1/responses?key=web-test-client`);
+      const request = { model: 'ui-test', input: 'Hello' };
+      const failure = await new Promise((resolve, reject) => {
+        socket.onopen = () => socket.send(JSON.stringify({ ...request, type: 'response.create' }));
+        socket.onmessage = event => resolve(JSON.parse(event.data));
+        socket.onerror = () => reject(new Error('Upgrade failed'));
+      });
+      socket.close();
+      if (failure.error?.reason !== 'configured_http') throw new Error(JSON.stringify(failure));
+      const response = await fetch('/v1/responses', { method: 'POST', body: JSON.stringify(request),
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer web-test-client',
+          'X-LLM-Proxy-Fallback-Id': failure.error.fallback_id } });
+      if (!response.ok) throw new Error(`POST ${response.status}`);
+      return response.headers.get('x-request-id');
+    });
+    await page.getByText('Usage', { exact: true }).first().click();
+    await page.getByText('Request Details', { exact: true }).first().click();
+    await page.locator(`[aria-label="Request Detail: ${id}"]`).click();
+    await page.locator('.proxy-request-dialog p').filter({ hasText: 'Client: http → Upstream: http · HTTP fallback: configured_http' }).waitFor();
+    await page.screenshot({ path: path.join(root, 'temp/responses-detail.png') });
+    await page.keyboard.press('Escape');
+    await openTab();
+    await row.locator('.provider-row-actions button.quiet').click();
+  }
+  await showAdvanced();
+  await transport.selectOption('auto');
   await name.fill('Updated');
   await save();
   await row.filter({ hasText: 'Updated' }).waitFor();
@@ -97,6 +140,12 @@ async function exercise(browser, url, locale) {
     `--proxy.data-dir=${dir}/data`, `--proxy.auth-dir=${dir}/auth`, `--proxy.config=${dir}/config.yaml`,
     '--proxy.management-token=web-test-admin', '--proxy.api-key=web-test-client'], { cwd: dir, stdio: 'ignore' });
   let browser;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ id: 'ui-response', object: 'response', output: [], status: 'completed' }));
+  }).listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
   try {
     for (let i = 0; i < 100; i++) {
       assert.equal(proxy.exitCode, null, `Could not start ${jar}`);
@@ -106,8 +155,10 @@ async function exercise(browser, url, locale) {
     // Chromium treats localhost as secure even over HTTP. Use a real insecure origin, not a crypto stub.
     browser = await chromium.launch({ executablePath: process.env.CHROME_PATH,
       args: ['--host-resolver-rules=MAP proxy.test 127.0.0.1', '--no-proxy-server'] });
-    for (const locale of ['en', 'zh-CN']) await exercise(browser, `http://proxy.test:${port}/`, locale);
+    for (const locale of ['en', 'zh-CN']) await exercise(browser, `http://proxy.test:${port}/`, locale,
+      `http://127.0.0.1:${upstream.address().port}/v1`);
   } finally {
+    upstream.close();
     await browser?.close();
     if (proxy.exitCode === null && proxy.kill()) await once(proxy, 'exit');
     fs.rmSync(dir, { recursive: true, force: true });

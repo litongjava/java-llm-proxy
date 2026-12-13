@@ -29,6 +29,10 @@ import okio.Okio;
 
 public class OAuthTransportService {
   public Kv payload(Provider provider, Kv body, String model, String endpoint) {
+    return payload(provider, body, model, endpoint, false);
+  }
+
+  Kv payload(Provider provider, Kv body, String model, String endpoint, boolean websocket) {
     if (!"oauth".equals(provider.authType)) { return body; }
     if (QoderTransportService.supports(provider.upstreamType)) { return Aop.get(QoderTransportService.class).payload(provider.upstreamType, body, model, endpoint); }
     if ("zcode".equals(provider.upstreamType)) { return Aop.get(ZCodeTransportService.class).payload(body, endpoint); }
@@ -54,11 +58,12 @@ public class OAuthTransportService {
       body.set("stream", true).set("store", false);
       body.putIfAbsent("instructions", "");
       // Responses accepts shorthand text; Codex requires a message list.
-      if (body.get("input") instanceof String input) {
+      if (!websocket && body.get("input") instanceof String input) {
         body.set("input", List.of(Kv.create().set("role", "user").set("content",
             List.of(Kv.create().set("type", "input_text").set("text", input)))));
       }
-      for (String field : List.of("previous_response_id", "generate", "prompt_cache_retention", "safety_identifier", "stream_options")) { body.remove(field); }
+      if (!websocket) { body.remove("previous_response_id"); body.remove("generate"); }
+      for (String field : List.of("prompt_cache_retention", "safety_identifier", "stream_options")) { body.remove(field); }
       if ("gpt-6-astra".equals(model) && body.get("input") instanceof List<?> input) {
         // The canonical compact window must be replayed verbatim, including signed reasoning.
         boolean compactWindow = input.stream().anyMatch(value -> {
@@ -145,9 +150,9 @@ public class OAuthTransportService {
   }
 
   public void websocketHeaders(Provider provider, Request.Builder request, boolean realtime) {
-    headers(provider, request);
+    if (realtime) { headers(provider, request); }
+    else { httpHeaders(provider, request); }
     Request current = request.build();
-    if (!realtime) { codexHeaders(provider, request, current); }
     for (String name : current.headers().names()) {
       String lower = name.toLowerCase(Locale.ROOT);
       if (HeaderService.transport(lower) || lower.startsWith("sec-websocket-") || lower.equals("accept")
@@ -156,7 +161,9 @@ public class OAuthTransportService {
         request.removeHeader(name);
       }
     }
-    request.header("OpenAI-Beta", realtime ? "realtime=v1" : "responses_websockets=2026-02-06");
+    if (realtime || "codex".equals(provider.upstreamType) || current.header("OpenAI-Beta") == null) {
+      request.header("OpenAI-Beta", realtime ? "realtime=v1" : "responses_websockets=2026-02-06");
+    }
   }
 
   private static void codexHeaders(Provider provider, Request.Builder request, Request current) {

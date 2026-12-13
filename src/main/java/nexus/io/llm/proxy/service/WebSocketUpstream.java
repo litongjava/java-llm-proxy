@@ -21,6 +21,8 @@ import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.HttpClientCodec;
+import io.netty.handler.codec.http.HttpContent;
+import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.websocketx.BinaryWebSocketFrame;
@@ -45,18 +47,19 @@ final class WebSocketUpstream extends SimpleChannelInboundHandler<WebSocketFrame
     void lost(WebSocketUpstream source);
   }
 
-  record Handshake(int status, Kv headers) {}
+  record Handshake(int status, Kv headers, String body) {}
   private static final MultiThreadIoEventLoopGroup IO = new MultiThreadIoEventLoopGroup(2,
       Thread.ofPlatform().daemon().name("websocket-io-", 0).factory(), NioIoHandler.newFactory());
-  private final CompletableFuture<Handshake> handshake = new CompletableFuture<>();
+  private final CompletableFuture<Handshake> handshake;
   private final Listener listener;
   private final Channel channel;
   private Kv headers = Kv.create();
   private final long opened = System.nanoTime();
   private int pendingReads;
 
-  WebSocketUpstream(Request request, String proxyUrl, Listener listener) throws Exception {
+  WebSocketUpstream(Request request, String proxyUrl, Listener listener, CompletableFuture<Handshake> handshake) throws Exception {
     this.listener = listener;
+    this.handshake = handshake;
     URI uri = URI.create(request.url().toString().replaceFirst("^http", "ws"));
     String host = request.url().host();
     int port = request.url().port();
@@ -90,32 +93,54 @@ final class WebSocketUpstream extends SimpleChannelInboundHandler<WebSocketFrame
           }
         }).connect(target).channel();
     channel.closeFuture().addListener(done -> {
-      handshake.complete(new Handshake(502, headers));
+      handshake.complete(new Handshake(502, headers, ""));
       listener.lost(this);
     });
   }
 
   // Capture the status before the protocol handler converts rejected upgrades into exceptions.
   private final class UpgradeHeaders extends ChannelInboundHandlerAdapter {
+    private int rejected;
+    private final Utf8Capture body = new Utf8Capture();
+
     @Override public void channelRead(ChannelHandlerContext ctx, Object msg) {
       if (msg instanceof HttpResponse response) {
         response.headers().forEach(pair -> headers.set(pair.getKey().toLowerCase(java.util.Locale.ROOT), pair.getValue()));
         headers = HeaderService.redact(headers);
         if (response.status().code() != 101) {
-          handshake.complete(new Handshake(response.status().code(), headers));
-          ReferenceCountUtil.release(msg);
-          ctx.close();
-          return;
+          rejected = response.status().code();
+          // Some gateways send a refusal without a length or EOF. Give the error body a short
+          // chance to identify a model error, not the full silent-upgrade deadline.
+          ctx.executor().schedule(() -> finishRejection(ctx), 200, TimeUnit.MILLISECONDS);
+        } else {
+          ctx.pipeline().remove(this);
         }
-        ctx.pipeline().remove(this);
+      }
+      if (rejected != 0) {
+        // A rejected upgrade can be a real model error. Inspect a bounded body, never log it.
+        if (msg instanceof HttpContent chunk) {
+          var content = chunk.content();
+          int count = Math.min(content.readableBytes(), 65536 - body.size());
+          body.writeBytes(ByteBufUtil.getBytes(content, content.readerIndex(), count));
+        }
+        boolean done = msg instanceof LastHttpContent || body.size() == 65536 || ResponsesWebSocketSupport.accountError(rejected);
+        ReferenceCountUtil.release(msg);
+        if (done) { finishRejection(ctx); }
+        return;
       }
       ctx.fireChannelRead(msg);
+    }
+
+    private void finishRejection(ChannelHandlerContext ctx) {
+      if (handshake.isDone()) { return; }
+      handshake.complete(new Handshake(rejected, headers, body.utf8()));
+      ctx.close();
     }
   }
 
   @Override public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
     if (event == WebSocketClientProtocolHandler.ClientHandshakeStateEvent.HANDSHAKE_COMPLETE) {
-      handshake.complete(new Handshake(101, headers));
+      handshake.complete(new Handshake(101, headers, ""));
     }
     ctx.fireUserEventTriggered(event);
   }
@@ -130,13 +155,14 @@ final class WebSocketUpstream extends SimpleChannelInboundHandler<WebSocketFrame
 
   @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) { ctx.close(); }
 
-  Handshake awaitHandshake() throws Exception { return handshake.get(35, TimeUnit.SECONDS); }
+  boolean upgrading() { return !handshake.isDone(); }
   void resume() {
     channel.eventLoop().execute(() -> {
       if (--pendingReads == 0) { channel.config().setAutoRead(true); }
     });
   }
-  boolean reusable() { return channel.isActive() && System.nanoTime() - opened < TimeUnit.HOURS.toNanos(1); }
+  boolean reusable() { return channel.isActive() && withinLifetime(System.nanoTime() - opened); }
+  static boolean withinLifetime(long age) { return age < TimeUnit.MINUTES.toNanos(55); }
   void send(String message) { channel.writeAndFlush(new TextWebSocketFrame(message)).addListener(ChannelFutureListener.CLOSE_ON_FAILURE); }
   void send(byte[] bytes) { channel.writeAndFlush(new BinaryWebSocketFrame(Unpooled.wrappedBuffer(bytes))).addListener(ChannelFutureListener.CLOSE_ON_FAILURE); }
   void cancel() { channel.close(); }

@@ -18,6 +18,9 @@ type RequestDetail = {
   thread_id?: string;
   protocol: string;
   method: string;
+  transport?: string;
+  upstreamTransport?: string;
+  fallbackReason?: string;
   path: string;
   status: number | null;
   requestHeaders: Record<string, unknown>;
@@ -202,7 +205,10 @@ export function RequestDetailDialog({ requestId, onClose }: { requestId: string;
         </button>
         <button type="button" className="secondary-button" aria-label={label('Close', '关闭')} onClick={onClose}><X size={18} /></button>
       </header>
-      {detail && <p>{detail.method} {detail.path} · {detail.status ?? '—'} · {formatted?.protocol ?? detail.protocol}</p>}
+      {detail && <p>{detail.method} {detail.path} · {detail.status ?? '—'} · {formatted?.protocol ?? detail.protocol}
+        {detail.upstreamTransport && <> · {label('Client', '客户端')}: {detail.transport} → {label('Upstream', '上游')}: {detail.upstreamTransport}</>}
+        {detail.fallbackReason && <> · {label('HTTP fallback', 'HTTP 回退')}: {detail.fallbackReason}</>}
+      </p>}
       {detail?.localUsage && detail.requestBody == null && <p>{label('This check ran directly from the desktop. Only its summary was saved; request and response bodies are unavailable.', '此检查由桌面端直接发起，仅保存了检查摘要，未保存请求和响应正文。')}</p>}
       {detail && <div className="proxy-client-context">
         {(['originator', 'session_id', 'thread_id'] as const).map(field => <div key={field}>

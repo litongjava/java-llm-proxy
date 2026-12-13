@@ -16,6 +16,7 @@ api-keys:
   multi-protocol:
     - name: Example gateway
       default-protocol: responses
+      responses-transport: auto
       protocol-endpoints:
         responses: https://gateway.example/v1
         anthropic: https://gateway.example/anthropic
@@ -26,7 +27,11 @@ api-keys:
 ```
 
 Matching incoming protocols use their native endpoint and response format.
-Unsupported protocols use the configured default and existing converters.
+Unsupported protocols use the configured default and existing converters on HTTP.
+For [Responses WebSocket](responses-websocket.md), `auto` (default) follows the
+client on both hops; `http` or a missing native Responses endpoint returns
+`websocket_not_supported` before output. The client must resend the complete
+turn over HTTP. Set `responses-transport` once for the group, not per key.
 Native-capable providers participate in native-priority selection. Provider
 resolution uses a request-local copy; concurrent clients cannot change another
 request's protocol. Explicit multi-protocol settings take precedence over the

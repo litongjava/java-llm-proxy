@@ -82,7 +82,8 @@ def run():
             self.wfile.write(body)
     mock = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
     threading.Thread(target=mock.serve_forever, daemon=True).start()
-    data = Path(tempfile.mkdtemp(prefix='matrix-', dir=root/'target'))
+    (root/'temp').mkdir(exist_ok=True)
+    data = Path(tempfile.mkdtemp(prefix='matrix-', dir=root/'temp'))
     port = free_port()
     def call(path, body=None, client=False, tool=None):
         headers = {'Authorization': 'Bearer '+('matrix-client' if client else 'matrix-admin'), 'Content-Type': 'application/json'}
@@ -95,8 +96,9 @@ def run():
             return response.read().decode(), response.headers
     with (data/'server.log').open('wb') as log:
         process = subprocess.Popen(['java', '-jar', str(root/'target/java-llm-proxy-1.0.0.jar'), f'--server.port={port}',
-            f'--proxy.data-dir={data}', f'--proxy.config={data}/config.yaml', '--proxy.management-token=matrix-admin', '--proxy.api-key=matrix-client'],
-            stdout=log, stderr=log, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            '--server.address=127.0.0.1', f'--proxy.data-dir={data}', f'--proxy.auth-dir={data}/auth',
+            f'--proxy.config={data}/config.yaml', '--proxy.management-token=matrix-admin', '--proxy.api-key=matrix-client'],
+            cwd=data, stdout=log, stderr=log, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
             for _ in range(100):
                 try: call('/api/status'); break

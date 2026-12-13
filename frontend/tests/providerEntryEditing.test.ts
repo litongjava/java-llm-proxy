@@ -32,6 +32,18 @@ const edit = (groups: Value[], change: (draft: ProviderDraft) => void, section: 
 };
 
 describe('single-provider form edits over native groups', () => {
+  test('Responses transport belongs to the entire group, not the edited API key', () => {
+    const original = fixture();
+    const forced = edit(original, draft => { draft.responsesTransport = 'http'; }).result;
+    expect(forced[0]['responses-transport']).toBe('http');
+    expect(keys(forced[0])).toEqual(keys(cleanProviderGroup(original[0])));
+    const reset = edit(forced, draft => {
+      expect(draft.responsesTransport).toBe('http');
+      draft.responsesTransport = 'auto';
+    }, 'codex-api-key', 1).result;
+    expect(reset).toEqual(original.map(cleanProviderGroup));
+  });
+
   for (const section of ['codex-api-key', 'claude-api-key', 'gemini-api-key', 'interactions-api-key', 'vertex-api-key', 'xai-api-key', 'meta-api-key'] as const) {
     test(`${section} untouched form preserves inheritance, aliases, unknown configuration and sibling keys`, () => {
       const original = fixture();

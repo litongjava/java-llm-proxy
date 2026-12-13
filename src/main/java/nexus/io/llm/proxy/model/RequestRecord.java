@@ -10,6 +10,8 @@ public class RequestRecord {
   public long timestamp;
   public String method;
   public String transport = "http";
+  public String upstreamTransport;
+  public String fallbackReason;
   public boolean incremental;
   public String path;
   public String protocol;

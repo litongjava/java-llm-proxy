@@ -17,6 +17,9 @@ public class ResponsesWebSocketHandler implements IWebSocketHandler {
 
   public HttpResponse handshake(HttpRequest request, HttpResponse response, ChannelContext channel) {
     HttpResponse rejected = token.doBeforeHandler(request, request.getRequestLine(), response);
+    if (rejected == null && request.getRequestURI().endsWith("/responses")) {
+      response.addHeader("X-LLM-Proxy-Responses-WebSocket", "1");
+    }
     return rejected == null ? response : rejected;
   }
 

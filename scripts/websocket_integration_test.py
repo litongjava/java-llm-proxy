@@ -186,6 +186,10 @@ def run():
                 turns.append((connection, len(value), body.get('previous_response_id')))
                 if value == 'drop':
                     return
+                if value == 'after-text-silent':
+                    send_frame(self.wfile, {'type': 'response.output_text.delta', 'delta': 'started'})
+                    self.rfile.read(1)
+                    return
                 if value == 'hold':
                     waiting.set()
                     try:
@@ -229,11 +233,12 @@ def run():
     mock = ThreadingHTTPServer(('127.0.0.1', 0), Mock)
     threading.Thread(target=mock.serve_forever, daemon=True).start()
     upstream = f'http://127.0.0.1:{mock.server_port}'
-    data = Path(tempfile.mkdtemp(prefix='websocket-', dir=root/'target'))
+    (root/'temp').mkdir(exist_ok=True)
+    data = Path(tempfile.mkdtemp(prefix='websocket-', dir=root/'temp'))
     auth = data/'oauth'
     auth.mkdir()
     pooled = ['pool429', 'pool503', 'retry-event', 'partial', 'pinned']
-    for name, models in [('main', ['normal', 'limited', 'error', 'failed'] + pooled), ('backup', pooled),
+    for name, models in [('main', ['normal', 'limited', 'error', 'failed', 'drop'] + pooled), ('backup', pooled),
                          ('renew', ['refresh']), ('renew-event', ['refresh-event']), ('denied', ['denied'])]:
         (auth/f'{name}.json').write_text(json.dumps({'type': 'codex', 'access_token': 'fake-' + name,
             'account_id': 'account-' + name, 'models': models, 'refresh_token': 'fake-refresh',
@@ -272,8 +277,10 @@ def run():
         with connect('invalid', valid=False):
             pass
         with connect('basic', '/v1/responses') as stream:
-            create(stream, 'drop', 'ws-model')
-            assert event(stream)['type'] == 'error'
+            create(stream, 'drop', 'ws-drop')
+            assert event(stream)['error']['code'] == 'websocket_not_supported'
+            create(stream, 'fresh', 'ws-model')
+            completed(stream)
             create(stream, 'after drop', None)
             completed(stream)
         with connect('basic', '/v1/realtime?model=ws-model') as stream:
@@ -323,7 +330,11 @@ def run():
         assert list((data/'logs').glob('error-*.log'))
 
     def failover():
-        for case in ('pool429', 'pool503', 'retry-event'):
+        with connect('pool503') as stream:
+            create(stream, model='pool503')
+            assert event(stream)['error']['code'] == 'websocket_not_supported'
+            assert not records('pool503')
+        for case in ('pool429', 'retry-event'):
             for _ in range(2):
                 with connect(case) as stream:
                     create(stream, case, case)
@@ -344,10 +355,10 @@ def run():
             create(stream, 'delta', None, 'r1')
             completed(stream)
             assert turns[-1][0] == turns[-2][0] and turns[-1][2] == 'r1'
-            create(stream, 'drop')
-            assert event(stream)['type'] == 'error'
+            create(stream, 'drop', 'drop')
+            assert event(stream)['error']['code'] == 'websocket_not_supported'
             missing()
-            create(stream, 'limit', None)
+            create(stream, 'limit', 'normal')
             assert frame(stream)[1] == LIMIT
             missing()
             create(stream, 'close', None)
@@ -404,6 +415,12 @@ def run():
         assert slow_cancelled.wait(2)
 
     def idle():
+        with connect('silent-after-output') as stream:
+            create(stream, 'after-text-silent')
+            assert event(stream)['delta'] == 'started'
+            assert frame(stream)[0] == 8
+            assert [int(row['status']) for row in records('silent-after-output')] == [504]
+            assert attempts.count(('silent-after-output', 'main')) == 1
         with connect('idle') as stream:
             create(stream)
             completed(stream)
@@ -413,7 +430,8 @@ def run():
             assert stream.read(1) == b''
 
     tests = [basic, headers, large, refresh, rejected, failover, continuity, terminal, passthrough, disconnect, idle]
-    args = ['java', '-jar', str(root/'target/java-llm-proxy-1.0.0.jar'), f'--server.port={port}', f'--proxy.data-dir={data}',
+    args = ['java', '-jar', str(root/'target/java-llm-proxy-1.0.0.jar'), '--server.address=127.0.0.1',
+            f'--server.port={port}', f'--proxy.data-dir={data}',
             f'--proxy.config={data}/config.yaml', f'--proxy.auth-dir={auth}', '--proxy.management-token=ws-admin',
             '--proxy.api-key=ws-client', '--proxy.websocket.idle-timeout-seconds=2', '--proxy.outbound-proxy=direct',
             f'--proxy.oauth.codex.token-url={upstream}/token', f'--proxy.oauth.codex.api-base-url={upstream}/main']
@@ -428,7 +446,7 @@ def run():
                 except OSError:
                     time.sleep(.1)
             call('/api/providers/save', {'name': 'WebSocket test', 'protocol': 'responses', 'baseUrl': upstream+'/v1',
-                                         'apiKey': 'fake-ws', 'models': ['ws-model']})
+                                         'apiKey': 'fake-ws', 'models': ['ws-model', 'ws-drop']})
             for test in tests:
                 if len(sys.argv) > 1 and test.__name__ not in sys.argv[1:]:
                     continue

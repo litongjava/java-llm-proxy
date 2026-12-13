@@ -239,6 +239,7 @@ export type ProviderDraft = ProtocolDraft & {
   modelSelectionCatalog?: ModelOption[];
   prefix?: string;
   forceModelPrefix?: boolean;
+  responsesTransport?: 'auto' | 'http';
   headersText?: string;
   excludedModelsText?: string;
   disableCooling?: boolean | null;
@@ -737,6 +738,7 @@ const draftFromRow = (row: ProviderRow): ProviderDraft => {
       : '',
     disableCooling: typeof row.record['disable-cooling'] === 'boolean' ? row.record['disable-cooling'] : null,
     websockets: readBoolean(row.record, 'websockets'),
+    responsesTransport: row.record['responses-transport'] === 'http' ? 'http' : 'auto',
     thinkingLevels: definition.openAi
       ? thinkingLevelsFromModels(row.models)
       : undefined,
@@ -772,6 +774,7 @@ const emptyProviderDraft = (): ProviderDraft => ({
   excludedModelsText: '',
   disableCooling: null,
   websockets: false,
+  responsesTransport: 'auto',
   disabled: false,
   cloakMode: '',
   cloakStrictMode: false,
@@ -884,6 +887,10 @@ const applyAdvancedFields = (
   }
   if (draft.websockets !== undefined && (section === 'codex-api-key' || section === 'xai-api-key')) {
     next.websockets = draft.websockets;
+  }
+  if (section === 'codex-api-key' || section === 'multi-protocol') {
+    if (draft.responsesTransport === 'http') next['responses-transport'] = 'http';
+    else if (draft.responsesTransport === 'auto') delete next['responses-transport'];
   }
   if (
     section === 'claude-api-key'
@@ -2453,6 +2460,18 @@ export function ApiProviderDialog({
         ) : null}
             </AdvancedSettingsGroup>
             <AdvancedSettingsGroup title={providerText('connectionRouting')}>
+            {activeSection === 'codex-api-key' || (activeSection === 'multi-protocol' && draft.protocolEndpoints?.responses !== undefined) ? (
+              <label><span>{providerText('responsesTransport')}</span>
+                <Select aria-label={providerText('responsesTransport')} value={draft.responsesTransport ?? 'auto'} onChange={event => {
+                  const responsesTransport = event.currentTarget.value === 'http' ? 'http' : 'auto';
+                  setDraft(current => ({ ...current, responsesTransport }));
+                }}>
+                  <option value="auto">{providerText('transportAuto')}</option>
+                  <option value="http">{providerText('transportHttp')}</option>
+                </Select>
+                <small>{providerText('responsesTransportHint')}</small>
+              </label>
+            ) : null}
             <label><span>{t('apiAccess.field.priority')}</span><input type="number" step="1" value={draft.priority} onChange={(event) => updateTextField('priority', event.currentTarget.value)} placeholder={t('common.optional')} /></label>
             {!definition.openAi ? <>
               <label><span>{t('apiAccess.field.proxyUrl')}</span><input value={draft.proxyUrl ?? ''} onChange={(event) => updateTextField('proxyUrl', event.currentTarget.value)} placeholder="socks5://127.0.0.1:1080" /></label>
@@ -2496,7 +2515,7 @@ export function ApiProviderDialog({
                 </div>
               </div>
             ) : null}
-            {!grouped && (activeSection === 'codex-api-key' || activeSection === 'xai-api-key') ? (
+            {!grouped && activeSection === 'xai-api-key' ? (
               <div className="provider-advanced-toggle">
                 <div><strong>WebSocket</strong><span>{t('apiAccess.websocket.description')}</span></div>
                 <Switch title={t('apiAccess.websocket.enable')} checked={Boolean(draft.websockets)} onChange={(event) => updateBooleanField('websockets', event.currentTarget.checked)} />

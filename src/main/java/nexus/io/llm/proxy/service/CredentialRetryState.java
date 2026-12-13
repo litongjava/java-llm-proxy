@@ -17,6 +17,7 @@ public class CredentialRetryState {
   private final int maximum;
   public SettingsService.Selection next;
   public String tool = "";
+  String fallbackReason;
 
   public CredentialRetryState() {
     Kv retry = ProxyJson.object(Aop.get(DesktopConfigService.class).section("routing", "retry"));
