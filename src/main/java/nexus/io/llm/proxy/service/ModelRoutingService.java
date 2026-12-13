@@ -36,6 +36,7 @@ public class ModelRoutingService {
     String model = requested;
     if (!prefix.isEmpty() && model.startsWith(prefix + "/")) { model = model.substring(prefix.length() + 1); }
     else if (!prefix.isEmpty()) {
+      if (Boolean.TRUE.equals(provider.metadata.get("force-model-prefix"))) { return null; }
       Kv routing = ProxyJson.object(Aop.get(DesktopConfigService.class).section("routing"));
       if (Boolean.TRUE.equals(routing.getBoolean("force-model-prefix"))) { return null; }
     }

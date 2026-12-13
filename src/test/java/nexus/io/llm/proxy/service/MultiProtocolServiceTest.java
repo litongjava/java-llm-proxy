@@ -1,11 +1,29 @@
 package nexus.io.llm.proxy.service;
 
+import java.util.List;
 import java.util.Map;
 import nexus.io.llm.proxy.model.Provider;
 import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class MultiProtocolServiceTest {
+  @Test public void requiredProviderPrefixKeepsSharedNamesOffTheNewRoute() {
+    Provider gateway = new Provider();
+    gateway.upstreamType = "multi-protocol";
+    gateway.models = List.of("gpt-6-luna");
+    gateway.metadata.set("prefix", "opencode-go").set("force-model-prefix", true);
+    Provider original = new Provider();
+    original.models = gateway.models;
+    ModelRoutingService routing = new ModelRoutingService();
+    for (String tool : List.of("", "dsc")) {
+      assertNull(routing.resolve(gateway, "gpt-6-luna", tool));
+      assertEquals("gpt-6-luna", routing.resolve(original, "gpt-6-luna", tool));
+      assertEquals("gpt-6-luna", routing.resolve(gateway, "opencode-go/gpt-6-luna", tool));
+      assertNull(routing.resolve(original, "opencode-go/gpt-6-luna", tool));
+      assertEquals(List.of("opencode-go/gpt-6-luna"), List.copyOf(routing.visible(gateway, gateway.models, tool)));
+    }
+  }
+
   @Test public void selectsNativeEndpointAndFallsBackWithoutChangingProvider() {
     Provider provider = new Provider();
     provider.protocol = "responses";

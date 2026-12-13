@@ -5,8 +5,10 @@ export type ProviderKeyDraft = { id: string; value: Record<string, unknown>; tex
 export const providerGroupKeys = (group: Record<string, unknown>): Record<string, unknown>[] =>
   Array.isArray(group.keys) ? group.keys.filter(isRecord) : [];
 
+// Only used to identify rows in the editor. LAN HTTP pages lack crypto.randomUUID.
+let nextDraftId = 0;
 export function providerKeyDraft(value: Record<string, unknown> = {}): ProviderKeyDraft {
-  return { id: crypto.randomUUID(), value: structuredClone(value) };
+  return { id: `provider-key-${++nextDraftId}`, value: structuredClone(value) };
 }
 
 export function cleanProviderGroup(group: Record<string, unknown>): Record<string, unknown> {

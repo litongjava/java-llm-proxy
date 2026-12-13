@@ -83,6 +83,7 @@ const resolveRemark = (section: ProviderSection, locator: ApiAccessRemarkLocator
   }
   return '';
 };
+Object.assign(window, { isTauri: true });
 mockIPC((cmd, args: any) => {
   if (cmd === 'set_app_locale') return null;
   if (cmd === 'resolve_api_access_remarks') return args.queries.map((item: ApiAccessRemarkLocator & { providerSection: ProviderSection }) =>

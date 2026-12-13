@@ -6,6 +6,8 @@ import { ApiAccessPage } from '../../src/pages/ApiAccessPage';
 import '../../src/styles/index.css';
 
 localStorage.setItem('easy-cli-proxy-api.locale', 'en');
+// mockIPC installs invoke but does not select the native transport.
+Object.assign(window, { isTauri: true });
 mockIPC((command, args: any) => {
   if (command === 'resolve_api_access_remarks') return args.queries.map(() => '');
   if (command === 'save_api_access_remark' || command === 'set_app_locale') return null;

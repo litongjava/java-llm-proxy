@@ -101,7 +101,7 @@ import {
 } from '../services/providerEntries';
 import { getCurrentLocale, translate, useI18n } from '../i18n';
 import type { MessageKey } from '../i18n/resources';
-import { MessageNotice, FloatingNotice, useAppNotice } from '../appNotice';
+import { InlineNotice, MessageNotice, FloatingNotice, useAppNotice } from '../appNotice';
 import { Select } from '../components/Select';
 
 export type { ProviderSection } from '../services/apiAccessRemarks';
@@ -238,6 +238,7 @@ export type ProviderDraft = ProtocolDraft & {
   models: ModelOption[];
   modelSelectionCatalog?: ModelOption[];
   prefix?: string;
+  forceModelPrefix?: boolean;
   headersText?: string;
   excludedModelsText?: string;
   disableCooling?: boolean | null;
@@ -719,6 +720,7 @@ const draftFromRow = (row: ProviderRow): ProviderDraft => {
     baseUrl: row.baseUrl,
     ...providerProxyDraftFromRecord(row.section, row.record),
     ...(row.section === 'multi-protocol' ? {
+      forceModelPrefix: readBoolean(row.record, 'force-model-prefix'),
       protocolEndpoints: isRecord(row.record['protocol-endpoints']) ? { ...row.record['protocol-endpoints'] } as ProtocolDraft['protocolEndpoints'] : {},
       defaultProtocol: readString(row.record, 'default-protocol'),
     } : {}),
@@ -976,6 +978,8 @@ export const buildProviderRecord = (
   else delete next['base-url'];
   if (section === 'multi-protocol') {
     Object.assign(next, protocolConfiguration(draft), { name: draft.name.trim() });
+    if (draft.forceModelPrefix && draft.prefix?.trim()) next['force-model-prefix'] = true;
+    else delete next['force-model-prefix'];
   }
   if (draft.proxyUrl !== undefined && draft.proxyUrlEdited !== false) {
     const proxyUrl = draft.proxyUrl.trim();
@@ -1416,6 +1420,9 @@ export function ApiAccessPage() {
     if ((definition.openAi || activeSection === 'multi-protocol') && (!preparedDraft.name.trim() || preparedDraft.name.trim().length > 80 || /[\u0000-\u001f\u007f]/.test(preparedDraft.name))) {
       return { saved: false, target: 'form', error: t('apiAccess.entries.nameRequired') };
     }
+    if (activeSection === 'multi-protocol' && !preparedDraft.groupKeys?.length) {
+      return { saved: false, target: 'form', error: t('apiAccess.error.requiredKey') };
+    }
     const invalidKey = validateProviderGroupKeys(preparedDraft.groupKeys ?? []);
     if (invalidKey) return { saved: false, target: 'form', error: t('apiAccess.groups.invalidKey', { field: invalidKey }) };
     if (
@@ -1604,6 +1611,7 @@ export function ApiAccessPage() {
 
   const countForDefinition = (definition: ProviderDefinition) =>
     providerRowsFromGroups(definition.section, records[definition.section]).filter((row) => row.category === definition.id).length;
+  const addLabel = t(activeDefinition.openAi ? 'apiAccess.entries.addProvider' : 'apiAccess.entries.addKey');
 
   return (
     <section className="page management-page api-access-page">
@@ -1651,7 +1659,7 @@ export function ApiAccessPage() {
               </button>
               <button type="button" className="primary-button compact-button" onClick={openCreate} disabled={loading || busy}>
                 <Plus size={16} aria-hidden="true" />
-                {t(activeDefinition.openAi ? 'apiAccess.entries.addProvider' : 'apiAccess.entries.addKey')}
+                {addLabel}
               </button>
             </div>
           </div>
@@ -1659,10 +1667,11 @@ export function ApiAccessPage() {
           {loading ? (
             <div className="management-loading"><LoaderCircle size={20} className="spin" />{t('apiAccess.loading')}</div>
           ) : rows.length === 0 ? (
-            <EmptyState className="management-empty" icon={<Filter size={24} />} title={filter ? t('apiAccess.empty.filtered') : t('apiAccess.empty.none')}>
-              {filter ? t('apiAccess.empty.tryKeyword') : t('apiAccess.empty.addFirst', {
-                action: t(activeDefinition.openAi ? 'apiAccess.entries.addProvider' : 'apiAccess.entries.addKey'),
-              })}
+            <EmptyState className="management-empty" icon={<Filter size={24} />} title={filter ? t('apiAccess.empty.filtered') : t('apiAccess.empty.none')}
+              action={!filter && <button type="button" className="secondary-button compact-button" onClick={openCreate} disabled={busy}>
+                <Plus size={16} aria-hidden="true" />{addLabel}
+              </button>}>
+              {filter ? t('apiAccess.empty.tryKeyword') : null}
             </EmptyState>
           ) : (
             <DndContext
@@ -2027,6 +2036,10 @@ export function ApiProviderDialog({
   const [modelLoading, setModelLoading] = useState(false);
   const [modelError, setModelError] = useState('');
   const [formError, setFormError] = useState('');
+  const formErrorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (formError) formErrorRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [formError]);
   const [discoveredModels, setDiscoveredModels] = useState<ModelOption[]>([]);
   const [modelDiscoveryOpen, setModelDiscoveryOpen] = useState(false);
   const [thinkingLevelInput, setThinkingLevelInput] = useState('');
@@ -2293,7 +2306,7 @@ export function ApiProviderDialog({
         <label><span>{t('apiAccess.field.remark')}</span><input value={draft.remark} maxLength={80} onChange={(event) => updateTextField('remark', event.currentTarget.value)} placeholder={t('apiAccess.remarkPlaceholder')} /></label>
         {activeSection !== 'multi-protocol' ? <label><span>{t('apiAccess.field.baseUrl')}</span><input value={draft.baseUrl} onChange={(event) => updateTextField('baseUrl', event.currentTarget.value)} placeholder={activeSection === 'codex-api-key' || activeSection === 'openai-compatibility' ? t('apiAccess.baseRequiredPlaceholder') : t('apiAccess.baseOptionalPlaceholder')} /></label> : null}
         </div>
-        {activeSection === 'multi-protocol' ? <fieldset className="multi-protocol-fields"><legend>{providerText('protocols')}</legend>
+        {activeSection === 'multi-protocol' ? <fieldset className="multi-protocol-fields" onChange={() => setFormError('')}><legend>{providerText('protocols')}</legend>
           {(Object.entries(protocolLabels) as [MultiProtocol, string][]).map(([protocol, label]) => {
             const selected = Object.prototype.hasOwnProperty.call(draft.protocolEndpoints ?? {}, protocol);
             return <div key={protocol}>
@@ -2390,6 +2403,12 @@ export function ApiProviderDialog({
           <div className="provider-advanced-fields">
             <AdvancedSettingsGroup title={providerText('modelRules')}>
             <label><span>{t('apiAccess.field.prefix')}</span><input value={draft.prefix ?? ''} onChange={(event) => updateTextField('prefix', event.currentTarget.value)} placeholder={t('apiAccess.prefixPlaceholder')} /></label>
+            {activeSection === 'multi-protocol' && draft.prefix?.trim() ? (
+              <Checkbox label={providerText('forceModelPrefix')} checked={Boolean(draft.forceModelPrefix)} onChange={event => {
+                const forceModelPrefix = event.currentTarget.checked;
+                setDraft(current => ({ ...current, forceModelPrefix }));
+              }} />
+            ) : null}
             {activeSection !== 'openai-compatibility' ? (
               <label className="multiline-field">
                 <span>{t('apiAccess.field.excludedModels')}</span>
@@ -2495,7 +2514,9 @@ export function ApiProviderDialog({
           </div>
         </details>
         {formError ? (
-          <MessageNotice message={formError} onDismiss={() => setFormError('')} />
+          <div ref={formErrorRef}>
+            <InlineNotice notice={{ owner: 'api-provider-dialog', tone: 'error', message: formError }} onDismiss={() => setFormError('')} />
+          </div>
         ) : null}
         <div className="config-dialog-actions two-actions">
           <button type="button" className="secondary-button" onClick={onClose} disabled={busy}>{t('common.cancel')}</button>

@@ -93,7 +93,8 @@ const path = require('node:path');
             probe.style.font = style.font;
             probe.textContent = select.selectedOptions[0].textContent;
             document.body.append(probe);
-            const textHeight = probe.getBoundingClientRect().height;
+            // Use the same CSS pixel rounding as select.clientHeight.
+            const textHeight = probe.clientHeight;
             probe.remove();
             return {
               overlap: caption.getBoundingClientRect().bottom > select.getBoundingClientRect().top + 1,
@@ -102,7 +103,7 @@ const path = require('node:path');
             };
           });
         }, fontSize);
-        assert.ok(layout.length > 0 && layout.every(field => !field.overlap && field.contentHeight >= field.textHeight),
+        assert.ok(layout.length > 0 && layout.every(field => !field.overlap && field.textHeight > 0 && field.contentHeight >= field.textHeight),
           `Model labels and select text must fit at ${fontSize}px in a ${viewport.width}px window: ${JSON.stringify(layout)}`);
       }
       await modelOptions.evaluate(element => element.style.removeProperty('--font-size-label'));
@@ -167,7 +168,7 @@ const path = require('node:path');
     assert.equal(inherited.keys[0].cloak?.['cache-user-id'], undefined);
 
     await page.locator('.provider-category-panel button').filter({ hasText: 'OpenAI' }).click();
-    await page.getByRole('button', { name: 'Add Service', exact: true }).click();
+    await page.locator('.api-access-heading-tools').getByRole('button', { name: 'Add Service', exact: true }).click();
     const add = page.getByRole('dialog', { name: 'Add Service', exact: true });
     await assertViewportOverlay('.config-dialog-backdrop');
     await assertDialogControls(add);

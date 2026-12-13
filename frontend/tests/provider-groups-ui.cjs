@@ -13,7 +13,8 @@ const fs = require('node:fs/promises');
   try {
     await server.listen();
     const base = `http://127.0.0.1:${server.httpServer.address().port}`;
-    browser = await chromium.launch({ channel: 'msedge', headless: true, args: ['--no-proxy-server'] });
+    const channel = process.env.PLAYWRIGHT_CHANNEL || (process.platform === 'win32' ? 'msedge' : undefined);
+    browser = await chromium.launch({ channel, headless: true, args: ['--no-proxy-server'] });
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const errors = [];
     page.on('pageerror', (error) => errors.push(String(error)));
@@ -109,7 +110,7 @@ const fs = require('node:fs/promises');
     assert.deepEqual((await groups())[0], initial[1], 'Deleting the final key removes only its empty group');
 
     await page.locator('.provider-category-panel button').filter({ hasText: 'OpenAI' }).click();
-    await page.getByRole('button', { name: 'Add Service', exact: true }).click();
+    await page.locator('.api-access-heading-tools').getByRole('button', { name: 'Add Service', exact: true }).click();
     const service = page.getByRole('dialog', { name: 'Add Service', exact: true });
     await service.getByLabel('Service Name', { exact: true }).fill('New compatible service');
     await service.getByLabel('Base URL', { exact: true }).fill('https://compatible.example.test/v1');
@@ -128,6 +129,8 @@ const fs = require('node:fs/promises');
     // A legacy group remark must migrate to every individual key before the
     // backend removes group identities that are absent from allRecords.
     await page.goto(`${base}/tests/fixtures/provider-groups.html?scenario=remarks`);
+    // The selected category persists across navigation, including fixture scenarios.
+    await page.locator('.provider-category-panel button').filter({ hasText: 'Codex' }).click();
     const rowRemark = (index) => rows.nth(index).locator('.provider-row-title > strong');
     await rowRemark(1).getByText('Existing group note', { exact: true }).waitFor();
     await rows.nth(0).getByRole('button', { name: 'Edit', exact: true }).click();
@@ -145,7 +148,7 @@ const fs = require('node:fs/promises');
     await dialog.waitFor({ state: 'detached' });
     await page.reload();
     await rowRemark(1).getByText('Existing group note', { exact: true }).waitFor();
-    assert.equal(await rowRemark(0).count(), 0, 'An explicitly cleared remark stays empty after reload');
+    assert.equal(await rowRemark(0).textContent(), 'Codex API', 'A cleared remark falls back to the provider label after reload');
 
     await rows.nth(1).getByRole('button', { name: 'Edit', exact: true }).click();
     await dialog.getByLabel('Base URL', { exact: true }).fill('https://moved.example.test/v1');
@@ -159,7 +162,7 @@ const fs = require('node:fs/promises');
     assert.equal(detached[1]['base-url'], 'https://moved.example.test/v1');
     await page.reload();
     await rowRemark(1).getByText('Moved key note', { exact: true }).waitFor();
-    assert.equal(await rowRemark(0).count(), 0, 'Splitting a sibling into another group preserves an explicitly empty remark');
+    assert.equal(await rowRemark(0).textContent(), 'Codex API', 'Splitting a sibling preserves the cleared remark');
     assert.equal(await rows.nth(1).locator('.provider-row-url').getAttribute('title'), 'https://moved.example.test/v1');
 
     await page.evaluate(() => {
@@ -179,6 +182,7 @@ const fs = require('node:fs/promises');
     for (const viewport of [{ width: 1280, height: 800 }, { width: 640, height: 600 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(viewport);
       await page.goto(`${base}/tests/fixtures/provider-groups.html?locale=zh-CN`);
+      await page.locator('.provider-category-panel button').filter({ hasText: 'Codex' }).click();
       await rows.first().getByRole('button', { name: '编辑', exact: true }).click();
       const form = page.locator('.api-provider-dialog');
       await page.screenshot({ path: path.resolve(`bin-work/provider-groups-qa/edit-${viewport.width}.png`) });

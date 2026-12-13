@@ -27,7 +27,7 @@ const path = require('node:path');
     await page.route('**/*', (route) => route.request().url().startsWith(`${base}/`) ? route.continue() : route.abort());
     await page.goto(`${base}/tests/fixtures/provider-manual-models.html`, { waitUntil: 'domcontentloaded' });
     await page.locator('.provider-category-panel button').filter({ hasText: 'DeepSeek' }).click();
-    await page.getByRole('button', { name: 'Add API Key', exact: true }).click();
+    await page.locator('.api-access-heading-tools').getByRole('button', { name: 'Add API Key', exact: true }).click();
     const form = page.getByRole('dialog', { name: 'Add API Key', exact: true });
     await form.getByLabel('API Key', { exact: true }).fill('test-manual-key');
     await form.getByLabel('Base URL', { exact: true }).fill('https://relay.example.test');

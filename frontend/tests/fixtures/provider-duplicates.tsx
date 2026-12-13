@@ -17,6 +17,7 @@ fixture.providerFixture = {
   writes: [],
 };
 const remarks = new Map<string, string>();
+Object.assign(window, { isTauri: true });
 mockIPC((cmd, rawArgs) => {
   if (cmd === 'set_app_locale') return null;
   if (cmd === 'resolve_api_access_remarks') {

@@ -8,6 +8,7 @@ const messages = {
   protocolRequired: ['至少选择一种协议，并选择默认转换协议。', 'Select at least one protocol and a default conversion protocol.', 'プロトコルと既定の変換プロトコルを選択してください。'],
   endpointRequired: ['请为每个已选协议填写有效的 HTTP(S) Base URL。', 'Enter a valid HTTP(S) Base URL for every selected protocol.', '各プロトコルに有効な HTTP(S) Base URL を入力してください。'],
   modelRules: ['模型规则', 'Model rules', 'モデルルール'],
+  forceModelPrefix: ['此服务仅接受带前缀的模型名', 'Require this prefix for this service', 'このサービスではモデルの接頭辞を必須にする'],
   connectionRouting: ['连接与调度', 'Connection and routing', '接続とルーティング'],
   requestBehavior: ['请求行为', 'Request behavior', 'リクエスト動作'],
   inherit: ['继承 / 默认', 'Inherit / default', '継承 / 既定'],
