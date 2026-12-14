@@ -3,7 +3,6 @@ import json
 import subprocess
 import tempfile
 import threading
-import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,6 +12,8 @@ from oauth_integration_test import free_port
 def run():
     root = Path(__file__).resolve().parents[1]
     seen = []
+    discovery = threading.Event()
+    model_requests = []
     opaque = {'type': 'compaction', 'id': 'cmp-fixture', 'encrypted_content': 'opaque-exact-payload'}
     reasoning = {'type':'reasoning','id':'reasoning-fixture','encrypted_content':'signed-content'}
     search = {'id':'search-fixture','type':'web_search_call','status':'completed',
@@ -34,10 +35,17 @@ def run():
             try: super().handle()
             except ConnectionResetError: pass  # The isolated Java process closes keep-alive sockets on shutdown.
         def do_GET(self):
+            assert self.path.startswith('/v1/models?client_version=')
+            assert self.headers['Authorization'] == 'Bearer fixture-codex-token'
+            assert self.headers['ChatGPT-Account-Id'] == 'fixture-account'
+            model_requests.append(self.path)
+            discovery.set()
+            wire = json.dumps({'models':[{'slug':'gpt-6-astra'}, {'slug':'gpt-fixture-new','visibility':'list',
+                                  'input_modalities':['text','image']}]}).encode()
             self.send_response(200)
-            self.send_header('Content-Length', '13')
+            self.send_header('Content-Length', str(len(wire)))
             self.end_headers()
-            self.wfile.write(b'{"models":[]}')
+            self.wfile.write(wire)
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             seen.append((self.path, body, dict(self.headers)))
@@ -79,10 +87,11 @@ def run():
     data = Path(tempfile.mkdtemp(prefix='codex-native-', dir=root/'target'))
     auth = data/'auth'
     auth.mkdir()
-    (auth/'fixture-private-account.json').write_text(json.dumps({'type':'codex','access_token':'fixture-codex-token','account_id':'fixture-account','models':['gpt-6-astra']}), encoding='utf-8')
+    (auth/'fixture-private-account.json').write_text(json.dumps({'type':'codex','access_token':'fixture-codex-token','account_id':'fixture-account'}), encoding='utf-8')
     port = free_port()
     def call(path, body=None):
-        request = urllib.request.Request(f'http://127.0.0.1:{port}'+path, data=None if body is None else json.dumps(body).encode(), headers={'Authorization':'Bearer fixture-client','Content-Type':'application/json'})
+        request = urllib.request.Request(f'http://127.0.0.1:{port}'+path, data=None if body is None else json.dumps(body).encode(),
+                                         headers={'Authorization':'Bearer fixture-client','Content-Type':'application/json','Session-Id':'fixture-session'})
         with urllib.request.urlopen(request, timeout=15) as response:
             if body and body.get('stream'):
                 assert 'text/event-stream' in response.headers['Content-Type']
@@ -92,11 +101,9 @@ def run():
     with (data/'server.log').open('wb') as log:
         process = subprocess.Popen(['java','-jar',str(root/'target/java-llm-proxy-1.0.0.jar'),f'--server.port={port}',f'--proxy.data-dir={data}',f'--proxy.auth-dir={auth}',f'--proxy.config={data}/config.yaml','--proxy.api-key=fixture-client',f'--proxy.oauth.codex.api-base-url=http://127.0.0.1:{mock.server_port}/v1'], cwd=data, stdout=log, stderr=log, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         try:
-            for _ in range(100):
-                try: models = call('/tools/codex/v1/models'); break
-                except OSError: time.sleep(.1)
-            else: raise AssertionError('Proxy did not start')
-            for model in ('gpt-6-astra', 'gpt-image-2'):
+            assert discovery.wait(15), 'Codex discovery did not start before the first request'
+            models = call('/tools/codex/v1/models')
+            for model in ('gpt-6-astra', 'gpt-fixture-new', 'gpt-live-1-codex', 'gpt-image-2'):
                 entry = next(item for item in models['data'] if item['id'] == model)
                 assert entry['owned_by'] == 'openai', entry
                 assert entry['sources'] == [{'provider':'codex','model':model,'owned_by':'openai'}], entry
@@ -111,7 +118,7 @@ def run():
                 for shorthand in (False, True):
                     for stream in (False, True):
                         query = '搜索官方文档'
-                        body = {'model':'gpt-6-astra','stream':stream,
+                        body = {'model':'gpt-fixture-new','stream':stream,
                                 'input':query if shorthand else [{'role':'user','content':[{'type':'input_text','text':query}]}],
                                 'tools':[{'type':'web_search'}], 'tool_choice':'required',
                                 'include':['web_search_call.action.sources']}
@@ -128,7 +135,8 @@ def run():
                 result = call('/tools/codex/v1/images/'+endpoint, body)
                 assert result['data'][0]['b64_json'] == 'fixture-image'
                 assert seen[-1][1] == body
-            print('PASS: scoped models ownership/source, compact HTTP to native trigger, canonical encrypted output and usage, Codex OAuth generation/edit routes and account header')
+            assert len(model_requests) == 1, model_requests
+            print('PASS: startup discovery, scoped models ownership/source, compact HTTP to native trigger, canonical encrypted output and usage, Codex OAuth generation/edit routes and account header')
         finally:
             process.terminate()
             process.wait(timeout=15)

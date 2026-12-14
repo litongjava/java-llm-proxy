@@ -6,6 +6,7 @@ import nexus.io.llm.proxy.config.LLMProxyConfig;
 import nexus.io.tio.boot.TioApplication;
 import nexus.io.tio.boot.server.TioBootServer;
 import nexus.io.jfinal.aop.Aop;
+import nexus.io.llm.proxy.service.CodexModelService;
 import nexus.io.llm.proxy.service.LogService;
 import nexus.io.llm.proxy.service.PluginCommandService;
 import nexus.io.tio.utils.environment.EnvUtils;
@@ -34,6 +35,7 @@ public class LLMProxyApp {
       System.err.println("Plugin command failed: " + error.getMessage());
       System.exit(1);
     }
+    Thread.startVirtualThread(() -> Aop.get(CodexModelService.class).warmUp());
     long end = System.currentTimeMillis();
     System.out.println((end - start) + "ms");
   }

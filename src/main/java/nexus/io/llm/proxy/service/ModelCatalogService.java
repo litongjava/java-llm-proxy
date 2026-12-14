@@ -23,9 +23,6 @@ public class ModelCatalogService {
   private static final Logger log = LoggerFactory.getLogger(ModelCatalogService.class);
   private static volatile Kv catalog;
   private static final Object CATALOG_LOCK = new Object();
-  public ModelCatalogService() {
-    ensureCatalog();
-  }
 
   private static void ensureCatalog() {
     if (catalog != null) { return; }
@@ -93,12 +90,26 @@ public class ModelCatalogService {
     return false;
   }
   public List<?> definitions(String provider) throws Exception {
+    return definitions(provider, null, null);
+  }
+
+  List<?> definitions(String provider, String name, Kv credential) throws Exception {
     ManagementParameterValidator.identifier(provider);
     NativePlugin plugin = Aop.get(PluginService.class).provider(provider, true);
     if (plugin != null && plugin.supports("model_provider")) { return ProxyJson.list(plugin.call("model.static", Kv.create()).get("Models")); }
     if (Aop.get(NativeChannelService.class).supports(provider)) {
       return Aop.get(NativeChannelService.class).models(provider, null);
     }
+    if ("codex".equals(provider) && credential != null) {
+      List<Kv> discovered = Aop.get(CodexModelService.class).models(name, credential);
+      if (!discovered.isEmpty()) {
+        Map<String, Kv> models = new LinkedHashMap<>();
+        for (Kv model : discovered) { models.put(model.getStr("id"), model); }
+        return codexModels(models);
+      }
+    }
+    // Account discovery and exclusion checks do not need the third-party catalog.
+    ensureCatalog();
     Kv catalog = ModelCatalogService.catalog;
     String channel = switch (provider) { case "vertex" -> "gemini"; case "kimi-ai" -> "kimi"; default -> provider; };
     // Codex's bundled catalog is split by plan, while OAuth credentials use type "codex".
@@ -110,9 +121,7 @@ public class ModelCatalogService {
           if (model.getStr("id") != null) { models.putIfAbsent(model.getStr("id"), model); }
         }
       }
-      models.putIfAbsent("gpt-live-1-codex", Kv.create().set("id", "gpt-live-1-codex").set("object", "model").set("owned_by", "openai"));
-      models.putIfAbsent("gpt-image-2", imageModel());
-      return new ArrayList<>(models.values());
+      return codexModels(models);
     }
     return ProxyJson.list(catalog.get(channel));
   }
@@ -134,7 +143,7 @@ public class ModelCatalogService {
     } else if (Aop.get(NativeChannelService.class).supports(provider)) {
       credential = Aop.get(CredentialService.class).refreshed(name, false);
       models = Aop.get(NativeChannelService.class).models(provider, credential);
-    } else if (models.isEmpty()) { models = definitions(provider); }
+    } else if (models.isEmpty()) { models = definitions(provider, name, credential); }
     List<Kv> result = new ArrayList<>();
     for (Object value : models) {
       Kv item = value instanceof String ? Kv.create().set("id", value) : ProxyJson.object(value);
@@ -145,6 +154,13 @@ public class ModelCatalogService {
       result.add(imageModel());
     }
     return Kv.create().set("models", result);
+  }
+
+  private static List<Kv> codexModels(Map<String, Kv> models) {
+    // Live and image routes are independent of the chat model catalog.
+    models.putIfAbsent("gpt-live-1-codex", Kv.create().set("id", "gpt-live-1-codex").set("object", "model").set("owned_by", "openai"));
+    models.putIfAbsent("gpt-image-2", imageModel());
+    return new ArrayList<>(models.values());
   }
 
   private static Kv imageModel() {

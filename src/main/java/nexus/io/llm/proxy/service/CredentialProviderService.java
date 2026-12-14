@@ -56,7 +56,7 @@ public class CredentialProviderService {
           default -> "openai";
         };
         String base = switch (info.type) {
-          case "codex" -> "https://chatgpt.com/backend-api/codex";
+          case "codex" -> CodexModelService.BASE_URL;
           case "claude" -> "https://api.anthropic.com";
           case "kimi" -> "https://api.kimi.com/coding/v1";
           case "kimi-ai" -> "https://api.kimi.ai/coding/v1";
@@ -76,7 +76,7 @@ public class CredentialProviderService {
         }
         provider.baseUrl = ProxyJson.text(credential, "base_url", base).replaceAll("/+$", "");
         if (!channels.supports(info.type)) {
-          provider.baseUrl = ProxyJson.text(credential, "base_url", EnvUtils.get("proxy.oauth." + info.type + ".api-base-url", base)).replaceAll("/+$", "");
+          provider.baseUrl = apiBaseUrl(info.type, credential, base);
         }
         if ("zcode".equals(info.type)) { provider.baseUrl = Aop.get(ZCodeService.class).apiBaseUrl(credential); }
         List<?> availableModels = ProxyJson.list(credential.get("models"));
@@ -89,7 +89,7 @@ public class CredentialProviderService {
             availableModels = List.of();
           }
         } else if (availableModels.isEmpty()) {
-          availableModels = Aop.get(ModelCatalogService.class).definitions(info.type);
+          availableModels = Aop.get(ModelCatalogService.class).definitions(info.type, info.name, credential);
         }
         for (Object item : availableModels) {
           Kv details = ProxyJson.object(item);
@@ -108,6 +108,10 @@ public class CredentialProviderService {
     } catch (Exception error) {
       throw new IllegalStateException("Cannot load OAuth providers", error);
     }
+  }
+
+  static String apiBaseUrl(String type, Kv credential, String base) {
+    return ProxyJson.text(credential, "base_url", EnvUtils.get("proxy.oauth." + type + ".api-base-url", base)).replaceAll("/+$", "");
   }
 
   public Provider authorize(Provider provider) {
