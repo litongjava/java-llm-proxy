@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,6 +59,7 @@ class Proxy:
                 name, value = line.split(b':', 1)
                 headers[name.lower()] = value.strip()
             assert headers[b'x-llm-proxy-responses-websocket'] == b'1'
+            assert b'sec-websocket-extensions' not in headers
             yield stream
 
     def records(self, session):
@@ -141,15 +143,33 @@ class Mock(BaseHTTPRequestHandler):
         self.send_header('Upgrade', 'websocket')
         self.send_header('Connection', 'Upgrade')
         self.send_header('Sec-WebSocket-Accept', base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+        if case == 'deflate':
+            offer = self.headers['Sec-WebSocket-Extensions']
+            assert offer.split(';')[0] == 'permessage-deflate' and ',' not in offer, offer
+            self.send_header('Sec-WebSocket-Extensions', 'permessage-deflate')
+            decoder = zlib.decompressobj(-15)
+            encoder = zlib.compressobj(wbits=-15)
         self.end_headers()
         try:
             for index in range(20):
+                compressed = self.rfile.peek(1)[:1] == b'\xc1'
                 opcode, data = frame(self.rfile)
                 if opcode != 1:
                     return
+                assert compressed == (case == 'deflate')
+                if compressed:
+                    size = len(data)
+                    data = decoder.decompress(data + b'\x00\x00\xff\xff')
+                    assert size < len(data)
+                    print(f'PASS: upstream permessage-deflate turn {index + 1}: {len(data)} -> {size} bytes')
                 body = json.loads(data)
                 self.turns.append((self.headers['X-Dcl-Session-Id'], body))
                 action = body['input']
+                if compressed:
+                    reply = {'type': 'response.completed', 'response': {'id': f'r{index}', 'usage': USAGE}}
+                    encoded = encoder.compress(json.dumps(reply).encode()) + encoder.flush(zlib.Z_SYNC_FLUSH)
+                    send_frame(self.wfile, encoded[:-4], opcode=0x41)
+                    continue
                 if action.startswith('after-'):
                     _, stage, action = action.split('-')
                     send_frame(self.wfile, {'created': {'type': 'response.created', 'response': {'id': 'partial'}},
@@ -251,6 +271,21 @@ def exercise(proxy, base):
         assert event(ws) == {'type': 'codex.rate_limits'}
         assert event(ws)['response']['id'] == 'r1'
     print('PASS: auth, prefixes, API group, native over non-native default, converted routes declined, account change')
+
+    tools = [{'type': 'function', 'name': f'tool_{i}', 'description': 'Read source files. ' * 100} for i in range(19)]
+    for case in ('deflate', 'plain'):
+        before = len(Mock.gets)
+        with proxy.socket(case, case=case) as ws:
+            body = {'type': 'response.create', 'model': 'group/compression', 'input': 'full', 'tools': tools}
+            for i in range(2):
+                if i:
+                    body.update(input='delta', previous_response_id='r0')
+                send_frame(ws, body, True)
+                assert event(ws)['response']['id'] == f'r{i}'
+                assert Mock.turns[-1] == (case, dict(body, model='compression'))
+            assert len(Mock.gets) == before + 1 and not Mock.posts
+            assert 'permessage-deflate' in Mock.gets[-1][1]['Sec-WebSocket-Extensions']
+    print('PASS: compressed and declined upstream upgrades preserve tools, incremental input and plain downstream frames')
 
     def upgrade(args):
         position, code = args

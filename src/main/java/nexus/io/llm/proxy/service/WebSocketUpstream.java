@@ -31,6 +31,8 @@ import io.netty.handler.codec.http.websocketx.WebSocketClientProtocolConfig;
 import io.netty.handler.codec.http.websocketx.WebSocketClientProtocolHandler;
 import io.netty.handler.codec.http.websocketx.WebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketFrameAggregator;
+import io.netty.handler.codec.http.websocketx.extensions.WebSocketClientExtensionHandler;
+import io.netty.handler.codec.http.websocketx.extensions.compression.PerMessageDeflateClientExtensionHandshaker;
 import io.netty.handler.proxy.HttpProxyHandler;
 import io.netty.handler.proxy.Socks5ProxyHandler;
 import io.netty.handler.ssl.SslContext;
@@ -57,7 +59,8 @@ final class WebSocketUpstream extends SimpleChannelInboundHandler<WebSocketFrame
   private final long opened = System.nanoTime();
   private int pendingReads;
 
-  WebSocketUpstream(Request request, String proxyUrl, Listener listener, CompletableFuture<Handshake> handshake) throws Exception {
+  WebSocketUpstream(Request request, String proxyUrl, boolean compression, Listener listener,
+      CompletableFuture<Handshake> handshake) throws Exception {
     this.listener = listener;
     this.handshake = handshake;
     URI uri = URI.create(request.url().toString().replaceFirst("^http", "ws"));
@@ -66,8 +69,10 @@ final class WebSocketUpstream extends SimpleChannelInboundHandler<WebSocketFrame
     int max = EnvUtils.getInt("server.websocket.max-message-size", 33554432);
     DefaultHttpHeaders custom = new DefaultHttpHeaders();
     request.headers().forEach(pair -> custom.set(pair.getFirst(), pair.getSecond()));
+    // Extensions are negotiated per hop, never inherited from the client or provider headers.
+    custom.remove("Sec-WebSocket-Extensions");
     WebSocketClientProtocolConfig protocol = WebSocketClientProtocolConfig.newBuilder()
-        .webSocketUri(uri).customHeaders(custom).generateOriginHeader(false).maxFramePayloadLength(max).allowExtensions(false)
+        .webSocketUri(uri).customHeaders(custom).generateOriginHeader(false).maxFramePayloadLength(max).allowExtensions(compression)
         .handshakeTimeoutMillis(30000).build();
     SslContext tls = request.url().isHttps() ? SslContextBuilder.forClient().endpointIdentificationAlgorithm("HTTPS").build() : null;
     ManagementHttpService.OutboundProxy outbound = ManagementHttpService.outboundProxy(proxyUrl);
@@ -88,8 +93,13 @@ final class WebSocketUpstream extends SimpleChannelInboundHandler<WebSocketFrame
               pipeline.addLast(new HttpProxyHandler(proxyAddress, tunnel));
             }
             if (tls != null) { pipeline.addLast(tls.newHandler(ch.alloc(), host, port)); }
-            pipeline.addLast(new HttpClientCodec(), new UpgradeHeaders(), new HttpObjectAggregator(65536),
-                new WebSocketClientProtocolHandler(protocol), new WebSocketFrameAggregator(max), WebSocketUpstream.this);
+            pipeline.addLast(new HttpClientCodec(), new UpgradeHeaders(), new HttpObjectAggregator(65536));
+            if (compression) {
+              // Offer only RFC 7692. Bound inflation before aggregating decompressed fragments.
+              pipeline.addLast(new WebSocketClientExtensionHandler(
+                  new PerMessageDeflateClientExtensionHandshaker(6, false, 15, true, false, max)));
+            }
+            pipeline.addLast(new WebSocketClientProtocolHandler(protocol), new WebSocketFrameAggregator(max), WebSocketUpstream.this);
           }
         }).connect(target).channel();
     channel.closeFuture().addListener(done -> {

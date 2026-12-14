@@ -32,6 +32,13 @@ tool schema correction as on POST. The stream consists of JSON text events, not
 SSE lines. Only a known Responses lifecycle, output or error event establishes
 a turn, not a 101, a ping or a vendor event.
 
+The proxy offers `permessage-deflate` on **upstream Responses WebSockets** only.
+If the server omits this extension from its 101 response, frames stay uncompressed
+on that connection without a retry. The client-facing handshake is independent;
+never forward `Sec-WebSocket-Extensions` between hops. Realtime and HTTP are
+unchanged. Compression does not remove `tools` or any other request field. The
+captured JSON is not a measure of compressed network traffic.
+
 For example, Codex normally sends `codex.rate_limits`, `codex.response.metadata`,
 then `response.created`. The proxy holds the first two messages until the third
 arrives, then sends **all three** in wire order with their original bytes. JSON

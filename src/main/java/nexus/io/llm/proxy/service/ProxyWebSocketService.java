@@ -393,7 +393,7 @@ public class ProxyWebSocketService {
       Request outbound = builder.build();
       requestHeaders = HeaderService.redact(outbound.headers().toMultimap());
       responseHeaders = Kv.create();
-      upstream = new WebSocketUpstream(outbound, socketProxy, this, handshake);
+      upstream = new WebSocketUpstream(outbound, socketProxy, !realtime, this, handshake);
     }
 
     boolean refresh() {
