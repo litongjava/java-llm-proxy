@@ -145,18 +145,18 @@ final class RequestBodies {
       try (ResultSet rows = query.executeQuery()) {
         InputStream chunks = new InputStream() {
           ByteArrayInputStream part;
-          @Override public int read() throws IOException {
-            byte[] one = new byte[1];
-            return read(one, 0, 1) < 0 ? -1 : one[0] & 255;
+          private boolean availablePart() throws IOException {
+            if (part != null && part.available() > 0) return true;
+            try {
+              if (!rows.next()) return false;
+              part = new ByteArrayInputStream(rows.getBytes(1));
+              return true;
+            } catch (SQLException e) { throw new IOException(e); }
           }
+          @Override public int read() throws IOException { return availablePart() ? part.read() : -1; }
           @Override public int read(byte[] bytes, int offset, int length) throws IOException {
-            if (part == null || part.available() == 0) {
-              try {
-                if (!rows.next()) return -1;
-                part = new ByteArrayInputStream(rows.getBytes(1));
-              } catch (SQLException e) { throw new IOException(e); }
-            }
-            return part.read(bytes, offset, length);
+            if (length == 0) return 0;
+            return availablePart() ? part.read(bytes, offset, length) : -1;
           }
         };
         try (var reader = new InputStreamReader(new InflaterInputStream(chunks), UTF_8)) {

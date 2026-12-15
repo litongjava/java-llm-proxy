@@ -9,6 +9,7 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.tio.utils.environment.EnvUtils;
 
@@ -16,7 +17,7 @@ import nexus.io.tio.utils.environment.EnvUtils;
 final class BodyCapture extends OutputStream {
   static final int INLINE = 768 * 1024;
   private final int limit;
-  private ByteArrayOutputStream memory = new ByteArrayOutputStream();
+  private Memory memory = new Memory();
   private FileChannel file;
   private OutputStream sink = memory;
   private boolean failed;
@@ -24,22 +25,53 @@ final class BodyCapture extends OutputStream {
   BodyCapture() { this(EnvUtils.getInt("proxy.capture.max-bytes", INLINE)); }
   BodyCapture(int limit) { this.limit = Math.min(INLINE, Math.max(0, limit)); }
 
-  @Override public void write(int value) { write(new byte[] { (byte) value }); }
+  private static final class Memory extends ByteArrayOutputStream {
+    void reserve(int required, int limit) {
+      if (required > buf.length) buf = Arrays.copyOf(buf, Math.min(limit, Math.max(required, buf.length * 2)));
+    }
+  }
+
+  private void prepare(int length) throws IOException {
+    if (memory == null) return;
+    if (length <= limit - memory.size()) {
+      memory.reserve(memory.size() + length, limit);
+      return;
+    }
+    Path path = Files.createTempFile("proxy-body-", ".tmp");
+    try {
+      file = FileChannel.open(path, READ, WRITE, DELETE_ON_CLOSE);
+    } finally {
+      if (file == null) Files.deleteIfExists(path);
+    }
+    sink = Channels.newOutputStream(file);
+    memory.writeTo(sink);
+    memory = null;
+  }
+
+  // Reserve the whole frame so the final delimiter never doubles a large payload buffer.
+  void writeFrame(byte[] prefix, byte[] payload, byte[] suffix) {
+    if (failed) return;
+    try {
+      prepare(prefix.length + payload.length + suffix.length);
+      sink.write(prefix);
+      sink.write(payload);
+      sink.write(suffix);
+    } catch (IOException e) { failed = true; }
+  }
+
+  @Override public void write(int value) {
+    if (failed) return;
+    try {
+      prepare(1);
+      sink.write(value);
+    } catch (IOException e) { failed = true; }
+  }
+
   @Override public void write(byte[] bytes) { write(bytes, 0, bytes.length); }
   @Override public void write(byte[] bytes, int start, int count) {
     if (failed) return;
     try {
-      if (memory != null && count > limit - memory.size()) {
-        Path path = Files.createTempFile("proxy-body-", ".tmp");
-        try {
-          file = FileChannel.open(path, READ, WRITE, DELETE_ON_CLOSE);
-        } finally {
-          if (file == null) Files.deleteIfExists(path);
-        }
-        sink = Channels.newOutputStream(file);
-        memory.writeTo(sink);
-        memory = null;
-      }
+      prepare(count);
       sink.write(bytes, start, count);
     } catch (IOException e) {
       failed = true; // Recording failures must not interrupt delivery.

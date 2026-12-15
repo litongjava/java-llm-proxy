@@ -4,8 +4,10 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.*;
 import java.sql.DriverManager;
 import java.util.Random;
+import com.alibaba.fastjson2.JSON;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.tio.utils.environment.EnvUtils;
+import nexus.io.tio.utils.json.JsonUtils;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -29,6 +31,35 @@ public class ProxyWebSocketServiceTest {
     assertEquals(4, record.cachedTokens);
     assertEquals(3, record.reasoningTokens);
     assertNull(record.responseBody);
+  }
+
+  @Test public void inlineRecordRemainsJsonTextWithOriginalTypes() throws Exception {
+    String previous = EnvUtils.get("proxy.data-dir");
+    var root = folder.getRoot().toPath();
+    EnvUtils.set("proxy.data-dir", root.toString());
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement()) {
+      StorageService storage = new StorageService();
+      RequestRecord record = new RequestRecord();
+      record.id = "inline";
+      record.timestamp = 1800000000123L;
+      record.session_id = "session";
+      record.thread_id = "thread";
+      record.requestHeaders.set("custom", java.util.List.of("一", "two"));
+      record.requestBody = "中文🙂\t\r\n\0\u001f\\\"";
+      try (var capture = new BodyCapture(4)) {
+        capture.write('a');
+        capture.writeFrame(new byte[]{'b'}, new byte[]{'c'}, new byte[]{'d'});
+        capture.finish(record, "responseBody");
+      }
+      storage.record(record);
+      try (var row = sql.executeQuery("SELECT typeof(body),json_type(body,'$.timestamp'),body FROM requests")) {
+        assertTrue(row.next());
+        assertEquals("text", row.getString(1));
+        assertEquals("text", row.getString(2));
+        assertEquals(JSON.parseObject(JsonUtils.toJson(record)), JSON.parseObject(row.getString(3)));
+      }
+      assertEquals("abcd", storage.detail(record.id).responseBody);
+    } finally { EnvUtils.set("proxy.data-dir", previous); }
   }
 
   @Test public void adaptedErrorForksEvenAfterSpillAndDeletesWithRequest() throws Exception {
@@ -64,7 +95,7 @@ public class ProxyWebSocketServiceTest {
       assertFalse(loaded.responseTruncated);
       var json = new java.io.StringWriter();
       storage.detail(record.id, () -> json);
-      var rawDetail = com.alibaba.fastjson2.JSON.parseObject(json.toString()).getJSONObject("data");
+      var rawDetail = JSON.parseObject(json.toString()).getJSONObject("data");
       assertEquals(text, rawDetail.getString("requestBody"));
       assertEquals(text, rawDetail.getString("upstreamRequestBody"));
       assertEquals(loaded.responseBody, rawDetail.getString("responseBody"));

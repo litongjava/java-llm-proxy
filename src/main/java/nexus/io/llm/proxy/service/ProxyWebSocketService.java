@@ -115,14 +115,8 @@ public class ProxyWebSocketService {
     void write(byte[] original, byte[] delivered) {
       empty = false;
       if (original != delivered && upstream == null) upstream = downstream.fork();
-      if (upstream != null) writeEvent(upstream, original);
-      writeEvent(downstream, delivered);
-    }
-
-    private static void writeEvent(BodyCapture body, byte[] payload) {
-      body.write(DATA);
-      body.write(payload);
-      body.write(END);
+      if (upstream != null) upstream.writeFrame(DATA, original, END);
+      downstream.writeFrame(DATA, delivered, END);
     }
 
     void finish(RequestRecord record) {
@@ -149,7 +143,7 @@ public class ProxyWebSocketService {
     final ExecutorService worker = Executors.newSingleThreadExecutor(Thread.ofVirtual().name("ws-session-", 0).factory());
     final Map<String, String> responseIds = new HashMap<>();
     final ArrayDeque<Prelude> prelude = new ArrayDeque<>();
-    final int preludeLimit = EnvUtils.getInt("server.websocket.max-message-size", 33554432);
+    final int maxMessageSize = EnvUtils.getInt("server.websocket.max-message-size", 33554432);
     long preludeBytes;
     volatile WebSocketUpstream upstream;
     volatile long lastActivity = System.nanoTime();
@@ -428,7 +422,7 @@ public class ProxyWebSocketService {
       Request outbound = builder.build();
       requestHeaders = HeaderService.redact(outbound.headers().toMultimap());
       responseHeaders = Kv.create();
-      upstream = new WebSocketUpstream(outbound, socketProxy, !realtime, this, handshake);
+      upstream = new WebSocketUpstream(outbound, socketProxy, !realtime, maxMessageSize, this, handshake);
     }
 
     boolean refresh() {
@@ -494,7 +488,7 @@ public class ProxyWebSocketService {
       if (!ResponsesWebSocketSupport.startsTurn(type)) {
         // Bound storage including per-frame overhead. A resource limit must never authorize a replay.
         preludeBytes += data.length + 64L;
-        if (preludeBytes > preludeLimit) { reject(413, "BODY_LIMIT", "WebSocket prelude is too large"); }
+        if (preludeBytes > maxMessageSize) { reject(413, "BODY_LIMIT", "WebSocket prelude is too large"); }
         else { prelude.addLast(new Prelude(type, data)); }
         return false;
       }
