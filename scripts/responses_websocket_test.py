@@ -277,9 +277,9 @@ def exercise(proxy, base):
         before = len(Mock.gets)
         with proxy.socket(case, case=case) as ws:
             body = {'type': 'response.create', 'model': 'group/compression', 'input': 'full', 'tools': tools}
-            for i in range(2):
+            for i, value in enumerate(('full', 'delta', 'abc中🚀' * 180000, 'after large')):
                 if i:
-                    body.update(input='delta', previous_response_id='r0')
+                    body.update(input=value, previous_response_id=f'r{i-1}')
                 send_frame(ws, body, True)
                 assert event(ws)['response']['id'] == f'r{i}'
                 assert Mock.turns[-1] == (case, dict(body, model='compression'))

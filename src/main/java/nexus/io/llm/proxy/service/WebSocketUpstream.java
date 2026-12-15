@@ -15,6 +15,7 @@ import nexus.io.tio.core.exception.TioDecodeException;
 import nexus.io.tio.websocket.client.WebSocketConnection;
 import nexus.io.tio.websocket.common.Opcode;
 import nexus.io.tio.websocket.common.WebSocketPacket;
+import nexus.io.tio.websocket.common.WebSocketText;
 import okhttp3.Request;
 
 /** One upstream connection. Only the session worker mutates turn state. */
@@ -70,17 +71,27 @@ final class WebSocketUpstream {
   void resume() { consumed.release(); }
   boolean reusable() { return !writer.isShutdown() && withinLifetime(System.nanoTime() - opened); }
   static boolean withinLifetime(long age) { return age < TimeUnit.MINUTES.toNanos(55); }
-  void send(String message) { send(message.getBytes(StandardCharsets.UTF_8), false); }
-  void send(byte[] bytes) { send(bytes, true); }
+  void send(String message) {
+    if (message.length() < 1024 * 1024) {
+      byte[] bytes = message.getBytes(StandardCharsets.UTF_8);
+      enqueue(bytes.length, () -> socket.send(bytes, false));
+    } else {
+      WebSocketText text = new WebSocketText(message);
+      enqueue(text.byteLength(), () -> socket.send(text));
+    }
+  }
+  void send(byte[] bytes) { enqueue(bytes.length, () -> socket.send(bytes, true)); }
 
-  private void send(byte[] bytes, boolean binary) {
+  @FunctionalInterface private interface Write { void run() throws IOException; }
+
+  private void enqueue(int size, Write write) {
     // Bound slow peers by bytes as well as frame count. Never block the session worker.
-    if (!pendingBytes.tryAcquire(bytes.length)) { cancel(); return; }
+    if (!pendingBytes.tryAcquire(size)) { cancel(); return; }
     try {
       writer.execute(() -> {
-        try { socket.send(bytes, binary); }
+        try { write.run(); }
         catch (IOException failed) { cancel(); }
-        finally { pendingBytes.release(bytes.length); }
+        finally { pendingBytes.release(size); }
       });
     } catch (RejectedExecutionException closedOrFull) { cancel(); }
   }
