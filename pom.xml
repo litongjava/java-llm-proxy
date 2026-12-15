@@ -145,6 +145,10 @@
     <!-- 生产环境配置 -->
     <profile>
       <id>production</id>
+      <properties>
+        <!-- Repackage from a fresh thin JAR even when only a local Tio dependency changed. -->
+        <maven.jar.forceCreation>true</maven.jar.forceCreation>
+      </properties>
       <build>
         <resources>
           <resource>
