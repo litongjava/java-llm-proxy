@@ -50,6 +50,8 @@ java -jar target/java-llm-proxy-1.0.0.jar --server.address=0.0.0.0 --server.port
   --proxy.auth-dir=/var/lib/java-llm-proxy/auth
 ```
 
+低并发文本服务可以把上面的 `java -jar` 换成 `java "@scripts/low-memory.args" -jar`，其余参数保持不变。从其他目录启动时使用参数文件的绝对路径。这个可选的 JDK 21 配置从 16 MiB 堆起步，减少 G1 回收后保留的空闲堆，不改变诊断正文的采集方式。大消息仍可让堆和直接内存分别增长到 256 和 128 MiB，**不能保证进程或整机占用低于 256 MiB**。移除 `@scripts/low-memory.args` 并重启即可恢复原配置。
+
 浏览器打开 `http://<server>:8318/`，输入管理密钥（即 `proxy.management-token`）登录。静态页面公开，所有 `/api`、`/v8/management` 数据接口仍要求 `Authorization: Bearer <token>`。公网部署请使用 HTTPS 反向代理，不要直接暴露明文 HTTP。
 
 ### 管理密钥从哪来

@@ -1,0 +1,16 @@
+# JDK 21, low-concurrency text. Not a hard limit on process memory.
+# java @scripts/low-memory.args -jar target/java-llm-proxy-1.0.0.jar ...
+# Start small but allow large frames to grow both the heap and direct buffers.
+-Xms16m
+-Xmx256m
+-Xss512k
+-XX:+UseG1GC
+-XX:G1HeapRegionSize=2m
+-XX:MaxGCPauseMillis=20
+-XX:ActiveProcessorCount=2
+-XX:MaxDirectMemorySize=128m
+-XX:ReservedCodeCacheSize=32m
+
+# Keep less spare heap after collection without scheduling extra GC cycles.
+-XX:MinHeapFreeRatio=20
+-XX:MaxHeapFreeRatio=40
