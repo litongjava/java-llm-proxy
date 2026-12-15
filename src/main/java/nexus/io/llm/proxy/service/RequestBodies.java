@@ -9,6 +9,7 @@ import java.util.*;
 import java.util.zip.*;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.model.body.RespBodyVo;
+import nexus.io.tio.utils.hutool.FastByteArrayOutputStream;
 import nexus.io.tio.utils.json.JsonUtils;
 
 /** Large bodies are independent zlib streams. A row's fields name all identical copies in this request. */
@@ -20,12 +21,20 @@ final class RequestBodies {
   RequestBodies(RequestRecord source, RequestRecord stored, RequestImageService images) {
     String preview = images.externalize(source.requestBody);
     boolean sameRequest = Objects.equals(source.requestBody, source.upstreamRequestBody);
-    boolean sameResponse = Objects.equals(source.responseBody, source.upstreamResponseBody);
     stored.requestBody = include("requestBody", source.requestBody, preview, sameRequest);
     stored.upstreamRequestBody = include("upstreamRequestBody", source.upstreamRequestBody,
         sameRequest ? preview : images.externalize(source.upstreamRequestBody), sameRequest);
-    stored.responseBody = include("responseBody", source.responseBody, source.responseBody, sameResponse);
-    stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, sameResponse);
+    var responses = source.bufferedResponses();
+    var delivered = responses.get("responseBody");
+    if (source.status < 400 && delivered != null && delivered.contentEquals(responses.get("upstreamResponseBody"))) {
+      add("responseBody,upstreamResponseBody", delivered);
+    } else {
+      // Rewritten and interrupted responses need their own text, including in the error log.
+      responses.forEach((field, bytes) -> BodyCapture.assign(source, field, bytes.toString(UTF_8)));
+      boolean sameResponse = Objects.equals(source.responseBody, source.upstreamResponseBody);
+      stored.responseBody = include("responseBody", source.responseBody, source.responseBody, sameResponse);
+      stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, sameResponse);
+    }
     source.captures().forEach(this::add);
   }
 
@@ -63,6 +72,8 @@ final class RequestBodies {
         try (var out = new DeflaterOutputStream(new BufferedOutputStream(chunks, 65536), compressor, 8192)) {
           if (entry.getKey() instanceof FileChannel file) {
             Channels.newInputStream(file.position(0)).transferTo(out);
+          } else if (entry.getKey() instanceof FastByteArrayOutputStream memory) {
+            memory.writeTo(out);
           } else {
             // Chunk the conversion too: Writer.write(String) may allocate a body-sized char[].
             try (var writer = new OutputStreamWriter(out, UTF_8)) {

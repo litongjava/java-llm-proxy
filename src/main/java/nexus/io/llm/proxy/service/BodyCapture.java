@@ -2,22 +2,21 @@ package nexus.io.llm.proxy.service;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.StandardOpenOption.*;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.tio.utils.environment.EnvUtils;
+import nexus.io.tio.utils.hutool.FastByteArrayOutputStream;
 
 /** The threshold controls memory, not the number of bytes retained. */
 final class BodyCapture extends OutputStream {
   static final int INLINE = 768 * 1024;
   private final int limit;
-  private Memory memory = new Memory();
+  private FastByteArrayOutputStream memory = new FastByteArrayOutputStream();
   private FileChannel file;
   private OutputStream sink = memory;
   private boolean failed;
@@ -25,18 +24,8 @@ final class BodyCapture extends OutputStream {
   BodyCapture() { this(EnvUtils.getInt("proxy.capture.max-bytes", INLINE)); }
   BodyCapture(int limit) { this.limit = Math.min(INLINE, Math.max(0, limit)); }
 
-  private static final class Memory extends ByteArrayOutputStream {
-    void reserve(int required, int limit) {
-      if (required > buf.length) buf = Arrays.copyOf(buf, Math.min(limit, Math.max(required, buf.length * 2)));
-    }
-  }
-
   private void prepare(int length) throws IOException {
-    if (memory == null) return;
-    if (length <= limit - memory.size()) {
-      memory.reserve(memory.size() + length, limit);
-      return;
-    }
+    if (memory == null || length <= limit - memory.size()) return;
     Path path = Files.createTempFile("proxy-body-", ".tmp");
     try {
       file = FileChannel.open(path, READ, WRITE, DELETE_ON_CLOSE);
@@ -48,7 +37,7 @@ final class BodyCapture extends OutputStream {
     memory = null;
   }
 
-  // Reserve the whole frame so the final delimiter never doubles a large payload buffer.
+  // Decide whether to spill before writing any part of the frame.
   void writeFrame(byte[] prefix, byte[] payload, byte[] suffix) {
     if (failed) return;
     try {
@@ -95,12 +84,20 @@ final class BodyCapture extends OutputStream {
   }
 
   void finish(RequestRecord record, String... fields) {
-    String text = memory == null ? null : memory.toString(UTF_8);
+    boolean defer = memory != null && record.stream && !failed && memory.size() >= 64 * 1024;
+    String text = null;
     for (String field : fields) {
-      if (file != null) record.attach(field, file);
-      assign(record, field, text);
+      boolean request = field.equals("requestBody") || field.equals("upstreamRequestBody");
+      if (defer && !request) {
+        record.attachResponse(field, memory);
+        assign(record, field, null);
+      } else {
+        if (file != null) record.attach(field, file);
+        if (memory != null && text == null) text = memory.toString(UTF_8);
+        assign(record, field, text);
+      }
       if (failed) {
-        if (field.equals("requestBody") || field.equals("upstreamRequestBody")) record.requestTruncated = true;
+        if (request) record.requestTruncated = true;
         else record.responseTruncated = true;
       }
     }

@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 import com.jfinal.kit.Kv;
+import nexus.io.tio.utils.hutool.FastByteArrayOutputStream;
 
 @Data
 public class RequestRecord implements Cloneable {
@@ -61,6 +62,19 @@ public class RequestRecord implements Cloneable {
 
   public Map<String, FileChannel> captures() {
     return files == null ? Map.of() : files;
+  }
+
+  // Keep large streamed responses as UTF-8 until both sides and the final status are known.
+  @lombok.Getter(lombok.AccessLevel.NONE) @lombok.Setter(lombok.AccessLevel.NONE)
+  private transient Map<String, FastByteArrayOutputStream> bufferedResponses;
+
+  public void attachResponse(String field, FastByteArrayOutputStream bytes) {
+    if (bufferedResponses == null) bufferedResponses = new HashMap<>();
+    bufferedResponses.put(field, bytes);
+  }
+
+  public Map<String, FastByteArrayOutputStream> bufferedResponses() {
+    return bufferedResponses == null ? Map.of() : bufferedResponses;
   }
 
   /** Shallow copy for persistence; body strings and headers are never edited in place. */
