@@ -7,6 +7,7 @@ import datetime
 import json
 import sqlite3
 from pathlib import Path
+from request_bodies import captured_body
 
 
 def effort_from_body(raw):
@@ -44,7 +45,7 @@ def main():
                 continue
             # Do not infer the executed effort from the original request:
             # aliases or plugins may have changed or removed it upstream.
-            effort = effort_from_body(detail.get('upstreamRequestBody'))
+            effort = effort_from_body(captured_body(core, detail, 'upstreamRequestBody'))
             if effort:
                 updates.append((effort, row_id))
         print(f'Recoverable records: {len(updates)}')

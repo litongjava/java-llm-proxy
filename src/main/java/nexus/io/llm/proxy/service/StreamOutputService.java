@@ -1,24 +1,22 @@
 package nexus.io.llm.proxy.service;
 
-import java.nio.charset.StandardCharsets;
 import com.jfinal.kit.Kv;
+import nexus.io.tio.http.common.sse.SseFrameReader;
 
 /** Recognize generated deltas, excluding SSE heartbeats, roles, ids and usage. */
 final class StreamOutputService {
   private StreamOutputService() {}
 
   static boolean hasOutput(byte[] frame) {
-    StringBuilder data = new StringBuilder();
-    for (String line : new String(frame, StandardCharsets.UTF_8).split("\\r?\\n")) {
-      if (line.startsWith("data:")) { data.append(line.substring(5).stripLeading()).append('\n'); }
-    }
-    try { return output(ProxyJson.parse(data.toString())); }
+    String data = SseFrameReader.data(frame);
+    if (data == null || data.isEmpty() || "[DONE]".equals(data)) return false;
+    try { return hasOutput(ProxyJson.parse(data)); }
     catch (RuntimeException ignored) { return false; }
   }
 
   private static boolean text(Object value) { return value instanceof String s && !s.isEmpty(); }
 
-  private static boolean output(Kv value) {
+  static boolean hasOutput(Kv value) {
     String type = ProxyJson.text(value, "type", "");
     if (type.endsWith(".delta") && (type.contains("output_text") || type.contains("reasoning")
         || type.contains("function_call_arguments") || type.contains("custom_tool_call_input"))) {

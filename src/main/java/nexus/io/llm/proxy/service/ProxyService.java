@@ -21,6 +21,7 @@ import nexus.io.tio.core.Tio;
 import nexus.io.tio.core.ChannelContext;
 import nexus.io.tio.http.common.HttpRequest;
 import nexus.io.tio.http.common.HttpResponse;
+import nexus.io.tio.http.common.sse.SseFrameReader;
 import nexus.io.tio.http.server.util.SseEmitter;
 import nexus.io.tio.http.common.encoder.ChunkEncoder;
 import nexus.io.http.common.sse.ChunkedPacket;
@@ -34,10 +35,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
-import okhttp3.ResponseBody;
-import okio.BufferedSource;
 import okio.Buffer;
-import okio.Okio;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -226,6 +224,7 @@ public class ProxyService {
     response.removeHeaders("x-request-id");
     response.addHeader("x-request-id", record.id);
     Response upstream;
+    ResponseStream responseStream;
     Response owned = null;
     try {
       NativePlugin executor = provider.upstreamType == null ? null
@@ -304,48 +303,41 @@ public class ProxyService {
           && normalized.header("Content-Type", "").contains("text/event-stream")) {
         int eventLimit = EnvUtils.getInt("proxy.stream.max-event-bytes", 16777216);
         boolean beforeTranslation = hooks.has("response_before_translator");
-        String originalForResponse = beforeTranslation || hooks.has("response_translator")
-            || hooks.has("response_after_translator") ? request.getBodyString() : null;
+        boolean nativeRoute = hooks.nativeRoute(upstreamProtocol, protocol);
+        boolean translator = !nativeRoute && hooks.has("response_translator");
+        boolean afterTranslation = hooks.has("response_after_translator");
+        boolean transformed = beforeTranslation || nativeRoute || translator || afterTranslation;
+        String originalForResponse = beforeTranslation || translator || afterTranslation ? request.getBodyString() : null;
         String translatedForResponse = originalForResponse == null ? null : executedPayload;
-        InputStream events = new SseFrameInputStream(normalized.body().byteStream(), eventLimit, frame -> {
-          Aop.get(ProtocolFormatService.class).usage(record, new String(frame, StandardCharsets.UTF_8));
-          return beforeTranslation ? hooks.responsePhase(frame, upstreamProtocol, record, originalForResponse,
-              translatedForResponse, "response_before_translator", "response.normalize_before") : frame;
-        });
-        if (hooks.nativeRoute(upstreamProtocol, protocol)) {
+        InputStream events = normalized.body().byteStream();
+        // Translators may emit zero or several frames. Meter their input, never the rewritten output.
+        if (transformed) {
+          ProtocolFormatService format = Aop.get(ProtocolFormatService.class);
+          events = new SseFrameInputStream(events, eventLimit, frame -> {
+            format.usageFrame(record, frame);
+            return beforeTranslation ? hooks.responsePhase(frame, upstreamProtocol, record, originalForResponse,
+                translatedForResponse, "response_before_translator", "response.normalize_before") : frame;
+          });
+        }
+        if (nativeRoute) {
           events = new ProtocolEventStream(events, upstreamProtocol, protocol, model, responseTools);
-        } else if (hooks.has("response_translator")) {
+        } else if (translator) {
           events = new SseFrameInputStream(events, eventLimit, frame -> hooks.responsePhase(frame, upstreamProtocol,
               record, originalForResponse, translatedForResponse, "response_translator", "response.translate"));
         }
-        if (hooks.has("response_after_translator")) {
+        if (afterTranslation) {
           events = new SseFrameInputStream(events, eventLimit,
               frame -> hooks.responsePhase(frame, upstreamProtocol, record, originalForResponse, translatedForResponse,
                   "response_after_translator", "response.normalize_after"));
         }
-        events = new SseFrameInputStream(events, eventLimit, frame -> {
-          Aop.get(ReasoningIssuerService.class).observe(issuerSession, issuerIdentity, frame);
-          return frame;
-        });
-        BufferedSource source = Okio.buffer(Okio.source(events));
-        ResponseBody translated = new ResponseBody() {
-          public MediaType contentType() {
-            return MediaType.get("text/event-stream");
-          }
-
-          public long contentLength() {
-            return -1;
-          }
-
-          public BufferedSource source() {
-            return source;
-          }
-        };
-        upstream = normalized.newBuilder().removeHeader("Content-Length").body(translated).build();
+        responseStream = new ResponseStream(events, transformed, issuerSession, issuerIdentity);
+        upstream = normalized.newBuilder().removeHeader("Content-Length").build();
       } else if (normalized.isSuccessful() && "responses".equals(protocol) && normalized.body() != null
           && normalized.header("Content-Type", "").contains("application/json")) {
+        responseStream = null;
         upstream = Aop.get(ReasoningIssuerService.class).observeResponse(normalized, issuerSession, issuerIdentity);
       } else {
+        responseStream = null;
         upstream = normalized;
       }
     } catch (CredentialRetryState.NextCredential next) {
@@ -403,7 +395,7 @@ public class ProxyService {
       String originalForStream = streamPlugins ? request.getBodyString() : null;
       String translatedForStream = streamPlugins ? executedPayload : null;
       Thread.startVirtualThread(() -> stream(downstream, originalForStream, response, upstream, record, provider,
-          settings, captureLimit, translatedForStream, streamHooks));
+          settings, captureLimit, translatedForStream, streamHooks, responseStream));
       return response;
     }
     try (upstream) {
@@ -547,9 +539,17 @@ public class ProxyService {
     }
   }
 
+  record ResponseStream(InputStream input, boolean transformed, String session, String issuer) {}
+
   void stream(ChannelContext downstream, String originalBody, HttpResponse response, Response upstream,
       RequestRecord record, Provider provider, ProxySettings settings, int limit, String upstreamBody,
       PluginHookService.StreamHooks streamHooks) {
+    stream(downstream, originalBody, response, upstream, record, provider, settings, limit, upstreamBody, streamHooks, null);
+  }
+
+  void stream(ChannelContext downstream, String originalBody, HttpResponse response, Response upstream,
+      RequestRecord record, Provider provider, ProxySettings settings, int limit, String upstreamBody,
+      PluginHookService.StreamHooks streamHooks, ResponseStream events) {
     BodyCapture capture = settings.captureBodies ? new BodyCapture(limit) : null;
     PluginHookService hooks = Aop.get(PluginHookService.class);
     Kv headers = Kv.create().set(upstream.headers().toMultimap());
@@ -557,7 +557,7 @@ public class ProxyService {
     long index = 0;
     int historyBytes = 0;
     boolean completed = false;
-    try (upstream; InputStream input = upstream.body().byteStream()) {
+    try (upstream; InputStream input = events == null ? upstream.body().byteStream() : events.input()) {
       hooks.streamChunk(streamHooks, new byte[0], -1, record, headers, originalBody, upstreamBody, history);
       for (String name : upstream.headers().names()) {
         if (!HeaderService.transport(name)) {
@@ -575,16 +575,27 @@ public class ProxyService {
       if (!sendStreamHeaders(downstream, response)) {
         throw new DownstreamDisconnectedException();
       }
-      var frames = new nexus.io.tio.http.common.sse.SseFrameReader(input,
-          EnvUtils.getInt("proxy.stream.max-event-bytes", 16777216));
+      var frames = new SseFrameReader(input, EnvUtils.getInt("proxy.stream.max-event-bytes", 16777216));
+      ProtocolFormatService format = Aop.get(ProtocolFormatService.class);
+      ReasoningIssuerService issuers = Aop.get(ReasoningIssuerService.class);
       byte[] frame;
       while ((frame = frames.nextFrame()) != null) {
+        Kv event = null;
+        if (events != null) {
+          if (events.transformed()) {
+            issuers.observe(events.session(), events.issuer(), frame);
+          } else {
+            event = format.usageFrame(record, frame);
+            if (event != null) issuers.observeFrame(events.session(), events.issuer(), frame.length, event);
+          }
+        }
         byte[] chunk = hooks.streamChunk(streamHooks, frame, index++, record, headers, originalBody, upstreamBody,
             history);
         if (chunk.length == 0) {
           continue;
         }
-        if (record.firstByteMs == 0 && StreamOutputService.hasOutput(chunk)) {
+        if (record.firstByteMs == 0 && (event != null && chunk == frame
+            ? StreamOutputService.hasOutput(event) : StreamOutputService.hasOutput(chunk))) {
           record.firstByteMs = Math.max(1, System.currentTimeMillis() - record.timestamp);
         }
         if (streamHooks.history()) {

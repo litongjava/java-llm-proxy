@@ -62,6 +62,51 @@ public class ProxyWebSocketServiceTest {
     } finally { EnvUtils.set("proxy.data-dir", previous); }
   }
 
+  @Test public void sharesOnlyEqualBodiesAndReadsExistingInlineRows() throws Exception {
+    String previous = EnvUtils.get("proxy.data-dir");
+    var root = folder.getRoot().toPath();
+    EnvUtils.set("proxy.data-dir", root.toString());
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement()) {
+      StorageService storage = new StorageService();
+      RequestRecord record = new RequestRecord();
+      record.id = "shared";
+      record.requestBody = "r".repeat(65536);
+      record.upstreamRequestBody = new String(record.requestBody);
+      record.responseBody = "中文🙂\r\n\t\\\"".repeat(10000);
+      record.upstreamResponseBody = new String(record.responseBody);
+      storage.record(record);
+      try (var row = sql.executeQuery("SELECT body FROM requests")) {
+        assertTrue(row.next());
+        assertTrue(row.getString(1).length() < 4096);
+      }
+      try (var rows = sql.executeQuery("SELECT fields FROM request_body_chunks WHERE seq=0 ORDER BY fields")) {
+        assertTrue(rows.next());
+        assertEquals("requestBody,upstreamRequestBody", rows.getString(1));
+        assertTrue(rows.next());
+        assertEquals("responseBody,upstreamResponseBody", rows.getString(1));
+        assertFalse(rows.next());
+      }
+      var loaded = new StorageService().detail(record.id);
+      assertEquals(record.responseBody, loaded.responseBody);
+      assertSame(loaded.responseBody, loaded.upstreamResponseBody);
+      assertSame(loaded.requestBody, loaded.upstreamRequestBody);
+      var json = new java.io.StringWriter();
+      storage.detail(record.id, () -> json);
+      assertEquals(JSON.parseObject(JsonUtils.toJson(record)), JSON.parseObject(json.toString()).getJSONObject("data"));
+
+      record.id = "distinct";
+      record.requestBody = record.upstreamRequestBody = "r".repeat(65535);
+      record.upstreamResponseBody += "!";
+      storage.record(record);
+      var inline = storage.detail(record.id, () -> { throw new AssertionError("Expected inline bodies"); });
+      assertEquals(record.requestBody, inline.upstreamRequestBody);
+      assertEquals(record.responseBody, inline.responseBody);
+      assertEquals(record.upstreamResponseBody, inline.upstreamResponseBody);
+      sql.executeUpdate("UPDATE requests SET body=json_set(body,'$.upstreamResponseBody',json_extract(body,'$.responseBody')) WHERE id='distinct'");
+      assertEquals(record.responseBody, storage.detail(record.id).upstreamResponseBody);
+    } finally { EnvUtils.set("proxy.data-dir", previous); }
+  }
+
   @Test public void adaptedErrorForksEvenAfterSpillAndDeletesWithRequest() throws Exception {
     String previous = EnvUtils.get("proxy.data-dir");
     var root = folder.getRoot().toPath();
@@ -104,13 +149,17 @@ public class ProxyWebSocketServiceTest {
       assertNull(storage.queuedUsage(1).getFirst().responseBody);
       sql.executeUpdate("DELETE FROM requests");
       assertFalse(sql.executeQuery("SELECT 1 FROM request_body_chunks").next());
-      sql.execute("CREATE TRIGGER fail BEFORE INSERT ON request_body_chunks BEGIN SELECT RAISE(ABORT,'full'); END");
       RequestRecord bad = new RequestRecord();
       bad.id = "rollback";
       bad.requestBody = text;
-      try { storage.record(bad); fail(); } catch (IllegalStateException expected) { assertNotNull(expected.getCause()); }
-      assertNull(storage.detail(bad.id));
-      assertTrue(storage.queuedUsage(1).isEmpty());
+      for (String table : new String[] { "request_body_chunks", "requests" }) {
+        sql.execute("CREATE TRIGGER fail BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(ABORT,'full'); END");
+        try { storage.record(bad); fail(); } catch (IllegalStateException expected) { assertNotNull(expected.getCause()); }
+        assertNull(storage.detail(bad.id));
+        assertTrue(storage.queuedUsage(1).isEmpty());
+        assertFalse(sql.executeQuery("SELECT 1 FROM request_body_chunks").next());
+        sql.execute("DROP TRIGGER fail");
+      }
     } finally { EnvUtils.set("proxy.data-dir", previous); }
   }
 }

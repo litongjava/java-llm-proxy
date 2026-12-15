@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from request_bodies import captured_body
 
 
 def free_port():
@@ -59,10 +60,9 @@ def main():
             parser.error('--database is required for schema replay')
         with sqlite3.connect(Path(args.database).resolve().as_uri() + '?mode=ro', uri=True) as connection:
             row = connection.execute('select body from requests where id=?', (args.request_id,)).fetchone()
-        if not row:
-            raise RuntimeError('Source request not found')
-        source = json.loads(row[0])
-        client = json.loads(source['requestBody'])
+            if not row:
+                raise RuntimeError('Source request not found')
+            client = json.loads(captured_body(connection, json.loads(row[0]), 'requestBody'))
     run_dir = Path(tempfile.mkdtemp(prefix='antigravity-browser-', dir=root / 'target'))
     token = secrets.token_urlsafe(32)
     core_port = free_port()
@@ -148,15 +148,15 @@ def main():
             for _ in range(30):
                 with sqlite3.connect((run_dir / 'data/proxy.db').as_uri() + '?mode=ro', uri=True) as connection:
                     rows = connection.execute('select body from requests order by timestamp desc limit 1').fetchall()
-                if rows:
-                    candidate = json.loads(rows[0][0])
-                    if candidate['id'] not in [result['requestId'] for result in state['results']]:
-                        record = candidate
-                        break
+                    if rows:
+                        candidate = json.loads(rows[0][0])
+                        if candidate['id'] not in [result['requestId'] for result in state['results']]:
+                            record = candidate
+                            upstream = json.loads(captured_body(connection, record, 'upstreamRequestBody') or '{}').get('request', {})
+                            break
                 time.sleep(0.1)
             if record is None:
                 raise RuntimeError('Response returned without a recorded request')
-            upstream = json.loads(record.get('upstreamRequestBody') or '{}').get('request', {})
             declarations = (upstream.get('tools') or [{}])[0].get('functionDeclarations', [])
             errors = sum((schema_errors(tool.get('parameters')) for tool in declarations), [])
             checks = {'HTTP 200': status == 200, 'Antigravity selected': record['provider'].startswith('antigravity-'),

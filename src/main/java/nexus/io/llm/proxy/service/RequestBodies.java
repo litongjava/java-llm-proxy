@@ -13,22 +13,26 @@ import nexus.io.tio.utils.json.JsonUtils;
 
 /** Large bodies are independent zlib streams. A row's fields name all identical copies in this request. */
 final class RequestBodies {
+  // Below one chunk the extra transaction, compressor and buffers cost more than a second short string.
+  private static final int SHARED_MIN_CHARS = 64 * 1024;
   private final Map<Object, String> streams = new LinkedHashMap<>();
 
   RequestBodies(RequestRecord source, RequestRecord stored, RequestImageService images) {
     String preview = images.externalize(source.requestBody);
-    stored.requestBody = include("requestBody", source.requestBody, preview);
+    boolean sameRequest = Objects.equals(source.requestBody, source.upstreamRequestBody);
+    boolean sameResponse = Objects.equals(source.responseBody, source.upstreamResponseBody);
+    stored.requestBody = include("requestBody", source.requestBody, preview, sameRequest);
     stored.upstreamRequestBody = include("upstreamRequestBody", source.upstreamRequestBody,
-        Objects.equals(source.requestBody, source.upstreamRequestBody) ? preview : images.externalize(source.upstreamRequestBody));
-    stored.responseBody = include("responseBody", source.responseBody, source.responseBody);
-    stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody);
+        sameRequest ? preview : images.externalize(source.upstreamRequestBody), sameRequest);
+    stored.responseBody = include("responseBody", source.responseBody, source.responseBody, sameResponse);
+    stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, sameResponse);
     source.captures().forEach(this::add);
   }
 
-  private String include(String field, String text, String preview) {
+  private String include(String field, String text, String preview, boolean shared) {
     if (text == null) return null;
     boolean changed = !text.equals(preview);
-    if (!changed && text.length() <= BodyCapture.INLINE) return text;
+    if (!changed && text.length() <= BodyCapture.INLINE && (!shared || text.length() < SHARED_MIN_CHARS)) return text;
     add(field, text);
     return changed && preview.length() <= BodyCapture.INLINE ? preview : null;
   }

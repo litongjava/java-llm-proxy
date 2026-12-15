@@ -12,6 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import com.jfinal.kit.Kv;
 import nexus.io.llm.proxy.model.Provider;
+import nexus.io.tio.http.common.sse.SseFrameReader;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 
@@ -75,20 +76,16 @@ public class ReasoningIssuerService {
     if (session == null || session.isBlank() || frame == null || frame.length == 0 || frame.length > MAX_RECORDED_BODY) {
       return;
     }
-    String text = new String(frame, StandardCharsets.UTF_8);
-    if (!text.contains("\"reasoning\"")) { return; }
-    for (String line : text.split("\n")) {
-      if (!line.startsWith("data:")) { continue; }
-      String data = line.substring(5).strip();
-      if (!data.startsWith("{")) { continue; }
-      Kv value;
-      try {
-        value = ProxyJson.parse(data);
-      } catch (RuntimeException error) {
-        continue;
-      }
-      observeEvent(session, issuer, value);
-    }
+    String data = SseFrameReader.data(frame);
+    if (data == null || !data.contains("\"reasoning\"")) return;
+    Kv value;
+    try { value = ProxyJson.parse(data); }
+    catch (RuntimeException error) { return; }
+    observeEvent(session, issuer, value);
+  }
+
+  void observeFrame(String session, String issuer, int length, Kv event) {
+    if (length <= MAX_RECORDED_BODY) observeEvent(session, issuer, event);
   }
 
   void observeEvent(String session, String issuer, Kv value) {

@@ -122,6 +122,39 @@ public class ProxyAllocationTest extends TestCase {
       assertFalse(completed[2]);
     }
   }
+  public void testDirectSseMetersOnceAndPreservesCommentsMalformedDataAndTrailingFrame() throws Exception {
+    String wire = ": ping\r\n\r\ndata: invalid\n\nevent: delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\n"
+        + "data: \"delta\":\"中🙂\"}\r\n\r\ndata: {\"response\":{\"model\":\"actual\",\"usage\":{\"output_tokens\":12}}}";
+    for (boolean translated : new boolean[] { false, true }) {
+      RequestRecord record = new RequestRecord();
+      record.status = 200;
+      record.timestamp = System.currentTimeMillis();
+      ByteArrayOutputStream sent = new ByteArrayOutputStream();
+      ProxyService proxy = new ProxyService() {
+        @Override boolean sendStreamHeaders(ChannelContext downstream, HttpResponse response) { return true; }
+        @Override boolean sendStreamChunk(ChannelContext downstream, byte[] chunk) {
+          sent.writeBytes(chunk);
+          assertEquals(sent.toString(StandardCharsets.UTF_8).contains("中🙂"), record.firstByteMs > 0);
+          return true;
+        }
+        @Override void endStream(ChannelContext downstream) { }
+        @Override void closeStream(ChannelContext downstream) { fail("Unexpected stream interruption"); }
+        @Override void finish(RequestRecord saved, Provider provider, ProxySettings settings) { }
+      };
+      Response upstream = new Response.Builder().request(new Request.Builder().url("http://localhost/test").build())
+          .protocol(Protocol.HTTP_1_1).code(200).message("OK")
+          .body(ResponseBody.create(wire.getBytes(StandardCharsets.UTF_8), MediaType.get("text/event-stream"))).build();
+      var events = new ProxyService.ResponseStream(upstream.body().byteStream(), translated, "session", "issuer");
+      ProxySettings settings = new ProxySettings();
+      settings.captureBodies = false;
+      proxy.stream(null, null, new HttpResponse(), upstream, record, new Provider(), settings, 4096, null, hooks.streamHooks(), events);
+      assertEquals(wire, sent.toString(StandardCharsets.UTF_8));
+      assertEquals(translated ? 0 : 12, record.outputTokens);
+      assertEquals(translated ? null : "actual", record.responseModel);
+      assertNull(record.responseBody);
+    }
+  }
+
   public void testClientDisconnectIsNotUpstreamFailure() throws Exception {
     RequestRecord record = new RequestRecord();
     record.status = 200;

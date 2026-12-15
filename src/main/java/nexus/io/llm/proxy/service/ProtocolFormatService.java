@@ -9,6 +9,7 @@ import com.jfinal.kit.Kv;
 import nexus.io.jfinal.aop.Aop;
 import nexus.io.llm.proxy.model.FormattedRequest;
 import nexus.io.llm.proxy.model.RequestRecord;
+import nexus.io.tio.http.common.sse.SseFrameReader;
 import nexus.io.tio.utils.json.JsonUtils;
 
 public class ProtocolFormatService {
@@ -70,6 +71,21 @@ public class ProtocolFormatService {
 
   public void usage(RequestRecord record, String body) {
     for (Kv event : events(body)) usageEvent(record, event);
+  }
+
+  Kv usageFrame(RequestRecord record, byte[] frame) {
+    String data = SseFrameReader.data(frame);
+    if (data == null) {
+      // A few providers return a bare JSON object with an SSE content type.
+      int start = 0;
+      while (start < frame.length && Character.isWhitespace(frame[start])) start++;
+      if (start < frame.length && frame[start] == '{') usage(record, new String(frame, java.nio.charset.StandardCharsets.UTF_8));
+      return null;
+    }
+    if (data.isEmpty() || "[DONE]".equals(data)) return null;
+    Kv event = object(data);
+    usageEvent(record, event);
+    return event;
   }
 
   void usageEvent(RequestRecord record, Kv event) {

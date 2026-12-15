@@ -39,6 +39,22 @@ public class ReasoningIssuerServiceTest {
     return JsonUtils.toJsonWithLongAsNumber(payload).contains("opaque");
   }
 
+  @Test public void directAndTranslatedFramesRecognizeMultilineReasoningAndRespectTheSizeLimit() {
+    Provider account = provider("proxy-1", "sk-a");
+    String issuer = service.issuer(account, "model");
+    byte[] frame = ("event: done\r\ndata: {\"type\":\"response.output_item.done\",\r\n"
+        + "data: \"item\":{\"id\":\"rs_multi\",\"type\":\"reasoning\"}}\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+    Kv event = new ProtocolFormatService().usageFrame(new nexus.io.llm.proxy.model.RequestRecord(), frame);
+    service.observe("translated", issuer, frame);
+    service.observeFrame("direct", issuer, frame.length, event);
+    service.observeFrame("oversize", issuer, 8 * 1024 * 1024 + 1, event);
+    for (String session : List.of("translated", "direct", "oversize")) {
+      Kv request = payload("rs_multi");
+      service.filter(request, "responses", session, account, "model");
+      assertEquals(!"oversize".equals(session), hasEncrypted(request));
+    }
+  }
+
   @Test public void parsedEventsKeepReasoningOnlyForTheIssuingSession() {
     Provider account = provider("proxy-1", "sk-a");
     String issuer = service.issuer(account, "model");
