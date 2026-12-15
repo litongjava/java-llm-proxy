@@ -3,6 +3,7 @@ package nexus.io.llm.proxy.model;
 import lombok.Data;
 import java.nio.channels.FileChannel;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import com.jfinal.kit.Kv;
@@ -62,6 +63,23 @@ public class RequestRecord implements Cloneable {
 
   public Map<String, FileChannel> captures() {
     return files == null ? Map.of() : files;
+  }
+
+  // Already encoded in the database's zlib chunk format. A retry can replace just the upstream copy.
+  @lombok.Getter(lombok.AccessLevel.NONE) @lombok.Setter(lombok.AccessLevel.NONE)
+  private transient Map<String, byte[][]> packedRequests;
+
+  public void packRequest(String field, byte[][] chunks) {
+    if (chunks == null) {
+      if (packedRequests != null) packedRequests.remove(field);
+      return;
+    }
+    if (packedRequests == null) packedRequests = new LinkedHashMap<>();
+    packedRequests.put(field, chunks);
+  }
+
+  public Map<String, byte[][]> packedRequests() {
+    return packedRequests == null ? Map.of() : packedRequests;
   }
 
   // Keep large streamed responses as UTF-8 until both sides and the final status are known.

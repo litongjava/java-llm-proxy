@@ -29,6 +29,7 @@ import nexus.io.tio.core.ChannelContext;
 import nexus.io.tio.core.Tio;
 import nexus.io.tio.http.common.HttpRequest;
 import nexus.io.tio.utils.environment.EnvUtils;
+import nexus.io.tio.utils.json.Json;
 import nexus.io.tio.utils.json.JsonUtils;
 import nexus.io.tio.utils.validator.ParameterValidator;
 import nexus.io.tio.websocket.common.Opcode;
@@ -110,7 +111,32 @@ public class ProxyWebSocketService {
     private static final byte[] END = "\n\n".getBytes(StandardCharsets.UTF_8);
     private final BodyCapture downstream = new BodyCapture();
     private BodyCapture upstream;
+    private String[] outgoing;
+    private CompletableFuture<Void> packing;
     private boolean empty = true;
+
+    void prepared(String[] parts) { outgoing = parts; }
+
+    void sent(RequestRecord record) {
+      awaitPacking();
+      String[] parts = outgoing;
+      outgoing = null;
+      if (parts.length == 1 && parts[0].length() <= BodyCapture.INLINE
+          && (record.requestBody == null || record.requestBody.length() <= BodyCapture.INLINE)) {
+        RequestBodies.stage(record, parts);
+      } else {
+        // Only the request body fields belong to this job. Join before retry replacement or persistence,
+        // not before processing the first upstream event or cancelling the socket.
+        packing = CompletableFuture.runAsync(() -> RequestBodies.stage(record, parts), Thread::startVirtualThread);
+      }
+    }
+
+    private void awaitPacking() {
+      if (packing != null) {
+        packing.join();
+        packing = null;
+      }
+    }
 
     void write(byte[] original, byte[] delivered) {
       empty = false;
@@ -120,6 +146,9 @@ public class ProxyWebSocketService {
     }
 
     void finish(RequestRecord record) {
+      awaitPacking();
+      // A rejected or cancelled handshake still has a prepared request.
+      if (outgoing != null) RequestBodies.stage(record, outgoing);
       if (empty) return;
       if (upstream == null) downstream.finish(record, "responseBody", "upstreamResponseBody");
       else {
@@ -315,7 +344,7 @@ public class ProxyWebSocketService {
         ParameterValidator.require("responses".equals(provider.protocol) || "openai".equals(provider.protocol),
             "Realtime requires an OpenAI provider");
       }
-      String payload = pending == null ? null : payload(model);
+      String[] payload = pending == null ? null : payload(model);
       long deadline = System.nanoTime() + FIRST_EVENT_NANOS;
       if (upstream != null) {
         if (!realtime) { watchFirstEvent(deadline); }
@@ -341,7 +370,7 @@ public class ProxyWebSocketService {
       else { watchFirstEvent(deadline); }
     }
 
-    void connected(WebSocketUpstream.Handshake result, String payload) throws Exception {
+    void connected(WebSocketUpstream.Handshake result, String[] payload) throws Exception {
       if (closed) { return; }
       int status = result.status();
       responseHeaders = result.headers();
@@ -350,7 +379,10 @@ public class ProxyWebSocketService {
         record.upstreamResponseHeaders = record.responseHeaders = responseHeaders;
       }
       if (status == 101) {
-        if (payload != null) { upstream.send(payload); }
+        if (payload != null) {
+          upstream.send(payload);
+          if (capture != null) capture.sent(record);
+        }
         return;
       }
       String retryAfter = responseHeaders.getStr("retry-after");
@@ -369,7 +401,7 @@ public class ProxyWebSocketService {
       error(status, "upstream_handshake_failed", message, retryAfter);
     }
 
-    String payload(String model) throws Exception {
+    String[] payload(String model) throws Exception {
       Kv outgoing = ProxyJson.object(pending);
       if (realtime) {
         outgoing.set("response", ProxyJson.object(outgoing.get("response")).set("model", model));
@@ -398,8 +430,8 @@ public class ProxyWebSocketService {
         if (codex && nested) { outgoing = ProxyJson.object(pending).set("response", outgoing); }
         outgoing.set("type", "response.create");
       }
-      String payload = JsonUtils.toJsonWithLongAsNumber(outgoing);
-      if (capture != null) record.upstreamRequestBody = payload;
+      String[] payload = Json.getJson().toJsonParts(outgoing, false);
+      if (capture != null) capture.prepared(payload);
       return payload;
     }
 

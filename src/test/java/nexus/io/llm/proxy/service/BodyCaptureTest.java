@@ -120,4 +120,128 @@ public class BodyCaptureTest {
     assertEquals(value, saved.responseBody);
     assertSame(saved.responseBody, saved.upstreamResponseBody);
   }
+
+  @Test public void retentionRemovesOldChunksAndQueueEntriesAfterCommit() throws Exception {
+    record.requestBody = record.upstreamRequestBody = text;
+    storage.record(record);
+    assertEquals(text, storage.detail(record.id).requestBody);
+    RequestRecord current = record.copy();
+    current.id = "current";
+    current.timestamp = System.currentTimeMillis();
+    storage.record(current, 1, null);
+    assertNull(storage.detail(record.id));
+    assertEquals(text, storage.detail(current.id).requestBody);
+    assertEquals(1, storage.queuedUsage(2).size());
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));
+        var sql = db.createStatement();
+        var rows = sql.executeQuery("SELECT request_id FROM request_body_chunks UNION SELECT id FROM usage_queue")) {
+      assertTrue(rows.next());
+      assertEquals(current.id, rows.getString(1));
+      assertFalse(rows.next());
+    }
+  }
+
+  @Test public void failedRetentionDoesNotRollBackCurrentRequestOrChunks() throws Exception {
+    storage.record(record);
+    RequestRecord current = record.copy();
+    current.id = "current";
+    current.timestamp = System.currentTimeMillis();
+    current.requestBody = current.upstreamRequestBody = text;
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));
+        var sql = db.createStatement()) {
+      sql.execute("CREATE TRIGGER fail BEFORE DELETE ON requests BEGIN SELECT RAISE(ABORT,'busy'); END");
+      try { storage.record(current, 1, null); fail(); } catch (IllegalStateException expected) {
+        assertEquals("Cannot prune usage", expected.getMessage());
+      }
+      assertNotNull(storage.detail(record.id));
+      assertEquals(text, storage.detail(current.id).upstreamRequestBody);
+      sql.execute("DROP TRIGGER fail");
+    }
+    storage.prune(1);
+    assertNull(storage.detail(record.id));
+    assertEquals(text, storage.detail(current.id).requestBody);
+  }
+
+  @Test public void packedRequestsReleaseTextAndReplaceOnlyRetriedPayload() throws Exception {
+    String original = "x".repeat(8191) + "🙂中".repeat(300000);
+    record.requestBody = original;
+    RequestBodies.stage(record, new String[]{original});
+    assertNull(record.requestBody);
+    assertNull(record.upstreamRequestBody);
+    assertFalse(JsonUtils.toJson(record).contains("packedRequests"));
+    byte[][] first = record.packedRequests().get("requestBody");
+    assertNotNull(first);
+    assertSame(first, record.packedRequests().get("upstreamRequestBody"));
+    RequestBodies.stage(record, new String[]{"[\"", original, "\"]"});
+    assertSame(first, record.packedRequests().get("requestBody"));
+    assertNotSame(first, record.packedRequests().get("upstreamRequestBody"));
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));
+        var sql = db.createStatement()) {
+      sql.execute("CREATE TRIGGER fail BEFORE INSERT ON request_body_chunks BEGIN SELECT RAISE(ABORT,'full'); END");
+      try { storage.record(record); fail(); } catch (IllegalStateException expected) { assertNotNull(expected.getCause()); }
+      assertNull(storage.detail(record.id));
+      sql.execute("DROP TRIGGER fail");
+    }
+    storage.record(record);
+    var loaded = storage.detail(record.id);
+    assertEquals(original, loaded.requestBody);
+    assertEquals("[\"" + original + "\"]", loaded.upstreamRequestBody);
+    assertNull(record.requestBody);
+    assertNull(record.upstreamRequestBody);
+  }
+
+  @Test public void cancelledAfterSendingStreamsErrorTextAndDoesNotKeepPriorAttempt() throws Exception {
+    byte[] data = new byte[1024 * 1024];
+    new java.util.Random(37).nextBytes(data);
+    String input = java.util.Base64.getEncoder().encodeToString(data);
+    record.requestBody = input;
+    RequestBodies.stage(record, new String[]{input, "!"});
+    byte[][] chunks = record.packedRequests().get("requestBody");
+    assertTrue(chunks.length > 1);
+    for (byte[] chunk : chunks) assertTrue(chunk.length <= 65536);
+    RequestBodies.stage(record, new String[]{"retry"});
+    record.status = 499;
+    storage.record(record);
+    assertNull(record.requestBody);
+    assertEquals("retry", record.upstreamRequestBody);
+    var error = new StringWriter();
+    RequestBodies.writeError(record, error);
+    assertEquals(input, JSON.parseObject(error.toString()).getString("requestBody"));
+    assertEquals("retry", JSON.parseObject(error.toString()).getString("upstreamRequestBody"));
+    var loaded = storage.detail(record.id);
+    assertEquals(input, loaded.requestBody);
+    assertEquals("retry", loaded.upstreamRequestBody);
+  }
+
+  @Test public void pendingCaptureFinishesBeforeRetryOrRejectedHandshakeIsStored() {
+    String first = "a".repeat(1048576);
+    record.requestBody = first;
+    try (var capture = new ProxyWebSocketService.EventCapture()) {
+      capture.prepared(new String[]{first});
+      capture.sent(record);
+      capture.prepared(new String[]{"attempt2", first});
+      capture.sent(record);
+      capture.prepared(new String[]{"rejected", first});
+      capture.finish(record);
+    }
+    storage.record(record);
+    var saved = storage.detail(record.id);
+    assertEquals(first, saved.requestBody);
+    assertEquals("rejected" + first, saved.upstreamRequestBody);
+  }
+
+  @Test public void stagingLeavesMediaForPreviewAndSmallTextInline() {
+    assertTrue(RequestImageService.mayContainMedia(new String[]{"data:audio/wav;b", "ase", "64,xx"}));
+    String media = "{\"file_data\":\"" + "x".repeat(BodyCapture.INLINE) + "\"}";
+    record.requestBody = "hello";
+    RequestBodies.stage(record, new String[]{media});
+    assertTrue(record.packedRequests().isEmpty());
+    assertSame(media, record.upstreamRequestBody);
+    storage.record(record);
+    assertEquals("hello", storage.detail(record.id).requestBody);
+    assertTrue(storage.detail(record.id).upstreamRequestBody.contains(RequestImageService.OMITTED));
+    var raw = new StringWriter();
+    storage.detail(record.id, () -> raw);
+    assertEquals(media, JSON.parseObject(raw.toString()).getJSONObject("data").getString("upstreamRequestBody"));
+  }
 }

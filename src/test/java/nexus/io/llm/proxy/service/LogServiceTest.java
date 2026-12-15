@@ -45,6 +45,38 @@ public class LogServiceTest {
     assertTrue(Files.isRegularFile(root.resolve("custom/error-123456.log")));
   }
 
+  @Test public void errorLogStreamsPackedFieldsWithoutChangingTheRecord() throws Exception {
+    String original = "x".repeat(8191) + "🙂中\r\n\t\"\\".repeat(120000);
+    record.requestBody = original;
+    RequestBodies.stage(record, new String[]{"[", original, "]"});
+    logs.recordError(record);
+    var saved = com.alibaba.fastjson2.JSON.parseObject(logs.error("error-123456.log"));
+    assertEquals(original, saved.getString("requestBody"));
+    assertEquals("[" + original + "]", saved.getString("upstreamRequestBody"));
+    assertNull(record.requestBody);
+    assertNull(record.upstreamRequestBody);
+  }
+
+  @Test public void cancelledResponseStreamsBothSpilledFieldsBeforeClosingSharedFile() throws Exception {
+    record.status = 499;
+    record.timestamp = System.currentTimeMillis();
+    String text = "x".repeat(8191) + "🙂中\r\n\t\"\\".repeat(3000);
+    try (var capture = new BodyCapture(1024)) {
+      capture.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      capture.finish(record, "responseBody", "upstreamResponseBody");
+    }
+    var file = record.captures().get("responseBody");
+    assertSame(file, record.captures().get("upstreamResponseBody"));
+    StorageService storage = new StorageService();
+    storage.record(record, 1, logs);
+    assertFalse(file.isOpen());
+    assertNull(record.responseBody);
+    assertEquals(text, storage.detail(record.id).responseBody);
+    var saved = com.alibaba.fastjson2.JSON.parseObject(logs.error("error-123456.log"));
+    assertEquals(text, saved.getString("responseBody"));
+    assertEquals(text, saved.getString("upstreamResponseBody"));
+  }
+
   @Test public void unwritablePathDoesNotThrow() throws Exception {
     EnvUtils.set("proxy.logs-dir", temporary.newFile().toString());
     logs.recordError(record);

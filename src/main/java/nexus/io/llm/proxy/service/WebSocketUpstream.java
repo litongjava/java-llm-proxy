@@ -71,15 +71,19 @@ final class WebSocketUpstream {
   void resume() { consumed.release(); }
   boolean reusable() { return !writer.isShutdown() && withinLifetime(System.nanoTime() - opened); }
   static boolean withinLifetime(long age) { return age < TimeUnit.MINUTES.toNanos(55); }
+  void send(String[] parts) {
+    if (parts.length == 1) send(parts[0]);
+    else send(WebSocketText.ofParts(parts));
+  }
   void send(String message) {
     if (message.length() < 1024 * 1024) {
       byte[] bytes = message.getBytes(StandardCharsets.UTF_8);
       enqueue(bytes.length, () -> socket.send(bytes, false));
     } else {
-      WebSocketText text = new WebSocketText(message);
-      enqueue(text.byteLength(), () -> socket.send(text));
+      send(new WebSocketText(message));
     }
   }
+  private void send(WebSocketText text) { enqueue(text.byteLength(), () -> socket.send(text)); }
   void send(byte[] bytes) { enqueue(bytes.length, () -> socket.send(bytes, true)); }
 
   @FunctionalInterface private interface Write { void run() throws IOException; }

@@ -15,7 +15,6 @@ import com.jfinal.kit.Kv;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.model.exception.BusinessException;
 import nexus.io.tio.utils.environment.EnvUtils;
-import nexus.io.tio.utils.json.JsonUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -112,8 +111,9 @@ public class LogService {
       return;
     }
     try {
-      Files.writeString(directory().resolve("error-" + record.id + ".log"), JsonUtils.toJson(record),
-          StandardCharsets.UTF_8);
+      try (var out = Files.newBufferedWriter(directory().resolve("error-" + record.id + ".log"), StandardCharsets.UTF_8)) {
+        RequestBodies.writeError(record, out);
+      }
       List<Path> errors = files().stream().filter(file -> file.getFileName().toString().startsWith("error-")).toList();
       int retention = EnvUtils.getInt("proxy.logs.error-files", 100);
       for (int i = 0; i < errors.size() - retention; i++) {

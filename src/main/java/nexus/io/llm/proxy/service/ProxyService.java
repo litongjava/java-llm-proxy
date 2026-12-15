@@ -669,9 +669,8 @@ public class ProxyService {
         record.transport, record.upstreamTransport, record.fallbackReason);
     record.cost = (record.inputTokens * provider.inputPrice + record.outputTokens * provider.outputPrice) / 1000000;
     try {
-      Aop.get(StorageService.class).record(record);
-      Aop.get(LogService.class).recordError(record);
-      Aop.get(StorageService.class).prune(settings.retentionDays);
+      LogService errors = record.status >= 400 ? Aop.get(LogService.class) : null;
+      Aop.get(StorageService.class).record(record, settings.retentionDays, errors);
       Aop.get(PluginHookService.class).completed(record);
     } catch (RuntimeException error) {
       LOG.error("Could not persist request {}", record.id, error);

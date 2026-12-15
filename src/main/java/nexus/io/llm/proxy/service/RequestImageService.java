@@ -29,10 +29,26 @@ public class RequestImageService {
     return Files.readAllBytes(file);
   }
 
-  public String externalize(String body) {
-    if (body == null || !(body.contains(";base64,") || body.contains("\"base64\"") || body.contains("\"file_data\"")
+  static boolean mayContainMedia(String body) {
+    return body != null && (body.contains(";base64,") || body.contains("\"base64\"") || body.contains("\"file_data\"")
         || body.contains("\"input_audio\"") || body.contains("\"input_video\"")
-        || body.contains("\"inlineData\"") || body.contains("\"inline_data\""))) return body;
+        || body.contains("\"inlineData\"") || body.contains("\"inline_data\""));
+  }
+
+  static boolean mayContainMedia(String[] parts) {
+    // An escaped data URL can straddle a JSON encoder boundary. Keep the longest marker's tail.
+    String tail = "";
+    for (String part : parts) {
+      if (mayContainMedia(part)) return true;
+      if (!tail.isEmpty() && mayContainMedia(tail + part.substring(0, Math.min(12, part.length())))) return true;
+      tail = part.length() >= 12 ? part.substring(part.length() - 12) : tail + part;
+      if (tail.length() > 12) tail = tail.substring(tail.length() - 12);
+    }
+    return false;
+  }
+
+  public String externalize(String body) {
+    if (!mayContainMedia(body)) return body;
     try {
       Object value = JSON.parse(body);
       boolean[] changed = { false };

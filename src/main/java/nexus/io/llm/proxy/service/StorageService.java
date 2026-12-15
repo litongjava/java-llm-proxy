@@ -207,14 +207,18 @@ public class StorageService {
   }
 
   public void record(RequestRecord record) {
+    record(record, null, null);
+  }
+
+  void record(RequestRecord record, Integer retentionDays, LogService errors) {
     try {
-      saveRecord(record);
+      saveRecord(record, retentionDays, errors);
     } finally {
       record.captures().values().forEach(BodyCapture::close);
     }
   }
 
-  private void saveRecord(RequestRecord record) {
+  private void saveRecord(RequestRecord record, Integer retentionDays, LogService errors) {
     HeaderService.captureClientContext(record);
     RequestRecord stored = record.copy();
     RequestBodies bodies = new RequestBodies(record, stored, requestImages);
@@ -252,6 +256,12 @@ public class StorageService {
           throw failure;
         }
       }
+      // Write the log after commit but before closing the spill files. Purge in a separate transaction.
+      if (!connection.getAutoCommit()) connection.setAutoCommit(true);
+      if (errors != null) errors.recordError(record);
+      if (retentionDays != null) prune(connection, retentionDays);
+    } catch (IllegalStateException e) {
+      throw e;
     } catch (Exception e) {
       throw new IllegalStateException("Cannot save request record", e);
     }
@@ -861,8 +871,17 @@ public class StorageService {
   }
 
   public void prune(int days) {
-    try (Connection connection = connection();
-        PreparedStatement statement = connection.prepareStatement("DELETE FROM requests WHERE timestamp<?")) {
+    try (Connection connection = connection()) {
+      prune(connection, days);
+    } catch (IllegalStateException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new IllegalStateException("Cannot prune usage", e);
+    }
+  }
+
+  private void prune(Connection connection, int days) {
+    try (PreparedStatement statement = connection.prepareStatement("DELETE FROM requests WHERE timestamp<?")) {
       statement.setLong(1, System.currentTimeMillis() - days * 86400000L);
       statement.executeUpdate();
     } catch (Exception e) {

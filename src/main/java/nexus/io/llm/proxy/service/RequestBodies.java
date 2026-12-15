@@ -16,7 +16,82 @@ import nexus.io.tio.utils.json.JsonUtils;
 final class RequestBodies {
   // Below one chunk the extra transaction, compressor and buffers cost more than a second short string.
   private static final int SHARED_MIN_CHARS = 64 * 1024;
+  private static final int CHUNK = 65536;
   private final Map<Object, String> streams = new LinkedHashMap<>();
+
+  /** Called after queuing a WebSocket send. Leave retry input and media preview processing intact. */
+  static void stage(RequestRecord record, String[] outgoing) {
+    String original = record.requestBody;
+    if (original != null && original.length() > BodyCapture.INLINE && !RequestImageService.mayContainMedia(original)) {
+      record.packRequest("requestBody", pack(original));
+      record.requestBody = null;
+    }
+    byte[][] packed = null;
+    if (outgoing.length > 1 || outgoing[0].length() > BodyCapture.INLINE) {
+      if (original != null && record.requestBody == null && matches(original, outgoing)) {
+        packed = record.packedRequests().get("requestBody");
+      } else if (!RequestImageService.mayContainMedia(outgoing)) {
+        packed = pack(outgoing);
+      }
+    }
+    record.packRequest("upstreamRequestBody", packed);
+    record.upstreamRequestBody = packed != null ? null : outgoing.length == 1 ? outgoing[0] : String.join("", outgoing);
+  }
+
+  private static boolean matches(String original, String[] parts) {
+    int offset = 0;
+    for (String part : parts) {
+      if (!original.startsWith(part, offset)) return false;
+      offset += part.length();
+    }
+    return offset == original.length();
+  }
+
+  private static byte[][] pack(String... parts) {
+    List<byte[]> chunks = new ArrayList<>();
+    OutputStream sink = new OutputStream() {
+      @Override public void write(int b) { throw new UnsupportedOperationException(); }
+      @Override public void write(byte[] bytes, int offset, int length) {
+        chunks.add(Arrays.copyOfRange(bytes, offset, offset + length));
+      }
+    };
+    try { compress(sink, parts); }
+    catch (IOException e) { throw new UncheckedIOException(e); }
+    return chunks.toArray(byte[][]::new);
+  }
+
+  private static void compress(OutputStream chunks, Object value) throws IOException {
+    Deflater compressor = new Deflater(Deflater.BEST_SPEED);
+    try (var out = new DeflaterOutputStream(new BufferedOutputStream(chunks, CHUNK), compressor, 8192)) {
+      if (value instanceof FileChannel file) {
+        Channels.newInputStream(file.position(0)).transferTo(out);
+      } else if (value instanceof FastByteArrayOutputStream memory) {
+        memory.writeTo(out);
+      } else {
+        // Writer.write(String) may allocate a body-sized char[]. Share one window across all parts.
+        String[] parts = value instanceof String[] texts ? texts : new String[]{(String) value};
+        try (var writer = new OutputStreamWriter(out, UTF_8)) {
+          char[] window = new char[8192];
+          for (String part : parts) {
+            for (int i = 0; i < part.length();) {
+              int n = Math.min(window.length, part.length() - i);
+              part.getChars(i, i + n, window, 0);
+              writer.write(window, 0, n);
+              i += n;
+            }
+          }
+        }
+      }
+    } finally { compressor.end(); }
+  }
+
+  private static void unpack(byte[][] chunks, Writer out) throws IOException {
+    var inputs = Arrays.stream(chunks).map(ByteArrayInputStream::new).toList();
+    var input = new SequenceInputStream(Collections.enumeration(inputs));
+    try (var reader = new InputStreamReader(new InflaterInputStream(input), UTF_8)) {
+      reader.transferTo(out);
+    }
+  }
 
   RequestBodies(RequestRecord source, RequestRecord stored, RequestImageService images) {
     String preview = images.externalize(source.requestBody);
@@ -36,6 +111,7 @@ final class RequestBodies {
       stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, sameResponse);
     }
     source.captures().forEach(this::add);
+    source.packedRequests().forEach(this::add);
   }
 
   private String include(String field, String text, String preview, boolean shared) {
@@ -68,25 +144,39 @@ final class RequestBodies {
             } catch (SQLException e) { throw new IOException(e); }
           }
         };
-        Deflater compressor = new Deflater(Deflater.BEST_SPEED);
-        try (var out = new DeflaterOutputStream(new BufferedOutputStream(chunks, 65536), compressor, 8192)) {
-          if (entry.getKey() instanceof FileChannel file) {
-            Channels.newInputStream(file.position(0)).transferTo(out);
-          } else if (entry.getKey() instanceof FastByteArrayOutputStream memory) {
-            memory.writeTo(out);
-          } else {
-            // Chunk the conversion too: Writer.write(String) may allocate a body-sized char[].
-            try (var writer = new OutputStreamWriter(out, UTF_8)) {
-              new StringReader((String) entry.getKey()).transferTo(writer);
-            }
-          }
-        } finally { compressor.end(); }
+        if (entry.getKey() instanceof byte[][] packed) {
+          for (byte[] chunk : packed) chunks.write(chunk);
+          continue;
+        }
+        compress(chunks, entry.getKey());
       }
     }
   }
 
+  @FunctionalInterface private interface BodyWriter { void write(Writer out) throws Exception; }
+
+  private static void slot(RequestRecord record, Map<String, BodyWriter> markers, String field, BodyWriter writer) {
+    String marker = UUID.randomUUID().toString();
+    BodyCapture.assign(record, field, marker);
+    markers.put(marker, writer);
+  }
+
+  static void writeError(RequestRecord record, Writer out) throws Exception {
+    if (record.packedRequests().isEmpty() && record.captures().isEmpty()) {
+      out.write(JsonUtils.toJson(record));
+      return;
+    }
+    RequestRecord copy = record.copy();
+    Map<String, BodyWriter> markers = new HashMap<>();
+    record.packedRequests().forEach((field, chunks) -> slot(copy, markers, field, target -> unpack(chunks, target)));
+    // A shared response uses the same channel twice. StorageService owns and closes it.
+    record.captures().forEach((field, file) -> slot(copy, markers, field, target ->
+        new InputStreamReader(Channels.newInputStream(file.position(0)), UTF_8).transferTo(target)));
+    writeSlots(JsonUtils.toJson(copy), markers, () -> out);
+  }
+
   static void restore(Connection db, RequestRecord record, java.util.function.Supplier<Writer> stream) throws Exception {
-    Map<String, String> markers = new HashMap<>();
+    Map<String, BodyWriter> markers = new HashMap<>();
     try (PreparedStatement slots = db.prepareStatement("SELECT fields FROM request_body_chunks WHERE request_id=? AND seq=0")) {
       slots.setString(1, record.id);
       try (ResultSet rows = slots.executeQuery()) {
@@ -95,9 +185,7 @@ final class RequestBodies {
           String text = null;
           for (String field : fields.split(",")) {
             if (stream != null) {
-              String marker = UUID.randomUUID().toString();
-              markers.put(marker, fields);
-              BodyCapture.assign(record, field, marker);
+              slot(record, markers, field, out -> transfer(db, record.id, fields, out));
             } else {
               if ((field.equals("requestBody") && record.requestBody != null)
                   || (field.equals("upstreamRequestBody") && record.upstreamRequestBody != null)) continue;
@@ -112,10 +200,12 @@ final class RequestBodies {
         }
       }
     }
-    if (markers.isEmpty()) return;
+    if (!markers.isEmpty()) writeSlots(JsonUtils.toJson(RespBodyVo.ok(record)), markers, stream);
+  }
+
+  private static void writeSlots(String json, Map<String, BodyWriter> markers, java.util.function.Supplier<Writer> stream) throws Exception {
     // Let the normal serializer choose field order, null handling and envelope. Replace only the
     // generated string contents, never matching on user-supplied field names or body text.
-    String json = JsonUtils.toJson(RespBodyVo.ok(record));
     var positions = new TreeMap<Integer, String>();
     for (String marker : markers.keySet()) {
       int pos = json.indexOf(marker);
@@ -146,7 +236,7 @@ final class RequestBodies {
     int cursor = 0;
     for (var slot : positions.entrySet()) {
       out.write(json, cursor, slot.getKey() - cursor);
-      transfer(db, record.id, markers.get(slot.getValue()), escaped);
+      markers.get(slot.getValue()).write(escaped);
       cursor = slot.getKey() + slot.getValue().length();
     }
     out.write(json, cursor, json.length() - cursor);
