@@ -78,6 +78,8 @@ def run():
                     else: assert connection.sock is sock
                     response=connection.getresponse()
                     assert response.chunked and response.status==200
+                    assert response.headers.get_all('Transfer-Encoding')==['chunked']
+                    assert 'Content-Length' not in response.headers
                     detail=json.loads(response.read())['data']
                     assert not detail['responseTruncated'] and detail['responseBody']==detail['upstreamResponseBody']
                     assert base64.b64decode(detail['responseBody'].removeprefix('base64:'))==audio
