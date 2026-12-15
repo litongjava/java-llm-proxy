@@ -164,11 +164,9 @@ public class ProxyService {
     } else if (pluginPayload != null) {
       payload = pluginPayload;
     }
-    int captureLimit = EnvUtils.getInt("proxy.capture.max-bytes", 4194304);
+    int captureLimit = EnvUtils.getInt("proxy.capture.max-bytes", BodyCapture.INLINE);
     if (settings.captureBodies) {
-      String originalBody = Aop.get(RequestImageService.class).externalize(request.getBodyString());
-      record.requestBody = truncate(originalBody, captureLimit);
-      record.requestTruncated = record.requestBody.length() < originalBody.length();
+      record.requestBody = request.getBodyString();
     }
     OAuthTransportService oauthTransport = Aop.get(OAuthTransportService.class);
     Kv outboundPayload = adapt(request, payload, settings, selection, provider, record, endpoint, retry.tool);
@@ -179,9 +177,7 @@ public class ProxyService {
       outboundPayload = CodexCompactionService.request(outboundPayload);
     }
     String upstreamBody = JsonUtils.toJsonWithLongAsNumber(outboundPayload);
-    record.upstreamRequestBody = settings.captureBodies
-        ? truncate(Aop.get(RequestImageService.class).externalize(upstreamBody), captureLimit)
-        : null;
+    record.upstreamRequestBody = settings.captureBodies ? upstreamBody : null;
     String url = UpstreamUrlService.endpoint(provider.baseUrl, upstreamProtocol,
         ("gemini".equals(upstreamProtocol) ? "/" + selection.model() : "")
             + (codexCompaction ? "/responses" : endpoint));
@@ -210,8 +206,7 @@ public class ProxyService {
       record.model = ProxyJson.text(outboundPayload, "model", selection.model());
     }
     if (settings.captureBodies) {
-      record.upstreamRequestBody = truncate(Aop.get(RequestImageService.class).externalize(executedPayload),
-          captureLimit);
+      record.upstreamRequestBody = executedPayload;
     }
     record.reasoningEffort = ReasoningEffortService
         .forRecord(prepared.bodyChanged() ? ProxyJson.parse(executedPayload) : outboundPayload, record.reasoningEffort);
@@ -298,6 +293,7 @@ public class ProxyService {
       if (settings.captureBodies && rawResponse.body() != null) {
         rawResponse = rawResponse.newBuilder().body(new CapturedResponseBody(rawResponse.body(), record, captureLimit))
             .build();
+        owned = rawResponse;
       }
       Response normalized = oauthTransport.response(provider, UpstreamResponseService.normalizeContentType(rawResponse),
           record.stream);
@@ -371,6 +367,7 @@ public class ProxyService {
           && route.executor() == null) {
         Aop.get(RoutingService.class).result(provider, selection.model(), 502, null);
         if (retry.advance(provider, route.model(), protocol, route.provider(), session)) {
+          record.captures().values().forEach(BodyCapture::close);
           throw new CredentialRetryState.NextCredential();
         }
       }
@@ -449,8 +446,9 @@ public class ProxyService {
       record.responseHeaders = HeaderService.redact(modifiedHeaders);
       response.setBody(bytes);
       if (settings.captureBodies) {
-        record.responseBody = Utf8Capture.prefix(bytes, captureLimit);
-        record.responseTruncated = bytes.length > captureLimit;
+        BodyCapture capture = new BodyCapture(captureLimit);
+        capture.write(bytes);
+        capture.finish(record, "responseBody");
       }
     } catch (Exception error) {
       LOG.warn("Upstream response processing failed for request {}", record.id, error);
@@ -552,7 +550,7 @@ public class ProxyService {
   void stream(ChannelContext downstream, String originalBody, HttpResponse response, Response upstream,
       RequestRecord record, Provider provider, ProxySettings settings, int limit, String upstreamBody,
       PluginHookService.StreamHooks streamHooks) {
-    Utf8Capture capture = settings.captureBodies ? new Utf8Capture() : null;
+    BodyCapture capture = settings.captureBodies ? new BodyCapture(limit) : null;
     PluginHookService hooks = Aop.get(PluginHookService.class);
     Kv headers = Kv.create().set(upstream.headers().toMultimap());
     List<byte[]> history = new ArrayList<>();
@@ -577,8 +575,8 @@ public class ProxyService {
       if (!sendStreamHeaders(downstream, response)) {
         throw new DownstreamDisconnectedException();
       }
-      SseFrameInputStream frames = new SseFrameInputStream(input,
-          EnvUtils.getInt("proxy.stream.max-event-bytes", 16777216), frame -> frame);
+      var frames = new nexus.io.tio.http.common.sse.SseFrameReader(input,
+          EnvUtils.getInt("proxy.stream.max-event-bytes", 16777216));
       byte[] frame;
       while ((frame = frames.nextFrame()) != null) {
         byte[] chunk = hooks.streamChunk(streamHooks, frame, index++, record, headers, originalBody, upstreamBody,
@@ -599,11 +597,7 @@ public class ProxyService {
           history.clear();
           historyBytes = 0;
         }
-        if (settings.captureBodies) {
-          int keep = Math.min(chunk.length, Math.max(0, limit - capture.size()));
-          capture.write(chunk, 0, keep);
-          record.responseTruncated |= keep < chunk.length;
-        }
+        if (capture != null) capture.write(chunk);
         if (!sendStreamChunk(downstream, chunk)) {
           throw new DownstreamDisconnectedException();
         }
@@ -619,7 +613,7 @@ public class ProxyService {
       record.error = UpstreamLifecycle.disconnected(downstream) ? "Client disconnected" : "Stream interrupted";
       record.status = UpstreamLifecycle.disconnected(downstream) ? 499 : 502;
     } finally {
-      record.responseBody = settings.captureBodies ? capture.utf8() : null;
+      if (capture != null) capture.finish(record, "responseBody");
       finish(record, provider, settings);
       // A complete response ends its chunked body and leaves the connection
       // open for the client's next request. Closing it without a
@@ -671,10 +665,6 @@ public class ProxyService {
     } catch (RuntimeException error) {
       LOG.error("Could not persist request {}", record.id, error);
     }
-  }
-
-  private String truncate(String value, int limit) {
-    return Utf8Capture.prefix(value, limit);
   }
 
   private static String firstNonBlank(String... values) {

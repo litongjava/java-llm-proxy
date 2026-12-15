@@ -35,4 +35,32 @@ public class SseFrameInputStreamTest extends TestCase {
       catch (IOException expected) { assertTrue(expected.getMessage().contains("limit")); }
     }
   }
+
+  public void testTransformOnlyWhenRequestedAndStopOnClose() throws Exception {
+    List<String> seen = new ArrayList<>();
+    ByteArrayInputStream source = new ByteArrayInputStream(": skip\n\ndata: x\n\ndata: y\n\n".getBytes(StandardCharsets.UTF_8));
+    SseFrameInputStream input = new SseFrameInputStream(source, 100, frame -> {
+      seen.add(new String(frame, StandardCharsets.UTF_8));
+      return frame[0] == ':' ? null : new byte[] { (byte) 255, 42 };
+    });
+    byte[] bytes = new byte[128];
+    assertEquals(0, input.read(bytes, 0, 0));
+    assertTrue(seen.isEmpty());
+    assertEquals(255, input.read());
+    assertEquals(1, input.read(bytes, 3, 100));
+    assertEquals(42, bytes[3]);
+    assertEquals(List.of(": skip\n\n", "data: x\n\n"), seen);
+    input.close();
+    assertNull(input.nextFrame());
+  }
+
+  public void testTransformFailureKeepsCause() throws Exception {
+    Exception failure = new Exception("hook failure");
+    try (SseFrameInputStream input = new SseFrameInputStream(new ByteArrayInputStream(new byte[] { '\n' }), 1, frame -> {
+      throw failure;
+    })) {
+      try { input.read(); fail("Expected plugin failure"); }
+      catch (IOException expected) { assertSame(failure, expected.getCause()); }
+    }
+  }
 }

@@ -2,7 +2,6 @@ package nexus.io.llm.proxy.service;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
-import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import com.jfinal.kit.Kv;
 import nexus.io.chat.UniChatClient;
@@ -62,13 +61,8 @@ public class NativeEndpointService {
     record.model = model; record.provider = provider.name; record.source = request.getHeader("user-agent");
     record.apiKeyName = String.valueOf(request.getLocalAttribute("proxy.identity"));
     record.requestHeaders = HeaderService.redact(request.getHeaders());
-    int captureLimit = EnvUtils.getInt("proxy.capture.max-bytes", 4194304);
+    int captureLimit = EnvUtils.getInt("proxy.capture.max-bytes", BodyCapture.INLINE);
     byte[] original = request.getBody() == null ? new byte[0] : request.getBody();
-    if (configuration.captureBodies) {
-      byte[] captured = requestCaptureBytes(original, contentType);
-      record.requestBody = capture(captured, contentType, captureLimit);
-      record.requestTruncated = captured.length > captureLimit;
-    }
     String base = provider.baseUrl;
     if ("gemini".equals(protocol) && base.endsWith("/models")) { base = base.substring(0, base.length() - 7); }
     HttpUrl.Builder url = HttpUrl.get(UpstreamUrlService.endpoint(base, protocol, endpoint)).newBuilder();
@@ -113,17 +107,20 @@ public class NativeEndpointService {
     }
     Request upstream = outbound.build();
     record.upstreamRequestHeaders = HeaderService.redact(upstream.headers().toMultimap());
-    if (body != null && configuration.captureBodies) {
-      Buffer sent = new Buffer(); body.writeTo(sent);
-      String sentType = body.contentType() == null ? contentType : body.contentType().toString();
-      record.upstreamRequestBody = capture(requestCaptureBytes(sent.readByteArray(), sentType), sentType, captureLimit);
-    }
     ManagementHttpService transport = Aop.get(ManagementHttpService.class);
     String proxy = ProxyJson.text(provider.metadata, "proxy_url", ProxyJson.text(provider.metadata, "proxy-url", transport.configuredProxy()));
     HttpResponse response = TioRequestContext.getResponse();
     response.addHeader("x-request-id", record.id);
     boolean streaming = false;
     try {
+      if (configuration.captureBodies) {
+        capture(record, original, contentType, "requestBody");
+        if (body != null) {
+          Buffer sent = new Buffer(); body.writeTo(sent);
+          String sentType = body.contentType() == null ? contentType : body.contentType().toString();
+          capture(record, sent.readByteArray(), sentType, "upstreamRequestBody");
+        }
+      }
       Response received = UniChatClient.execute(UpstreamLifecycle.client(
           transport.client(proxy, 0).newBuilder().readTimeout(0, TimeUnit.SECONDS).build(), request.getChannelContext(), record.id), upstream);
       record.status = received.code(); record.firstByteMs = System.currentTimeMillis() - record.timestamp;
@@ -147,8 +144,7 @@ public class NativeEndpointService {
         BusinessException.require(bytes.length <= maximum, 502, "UPSTREAM_SIZE", "Upstream response exceeds size limit");
         response.setBody(bytes);
         if (configuration.captureBodies) {
-          record.responseBody = capture(bytes, media, captureLimit); record.upstreamResponseBody = record.responseBody;
-          record.responseTruncated = bytes.length > captureLimit;
+          capture(record, bytes, media, "responseBody", "upstreamResponseBody");
         }
         if (media.contains("json") && received.isSuccessful()) {
           String text = new String(bytes, StandardCharsets.UTF_8);
@@ -169,18 +165,20 @@ public class NativeEndpointService {
     finally { if (!streaming) { Aop.get(ProxyService.class).finish(record, provider, configuration); } }
   }
 
-  private byte[] requestCaptureBytes(byte[] bytes, String type) {
-    if (type != null && type.contains("json")) {
-      return Aop.get(RequestImageService.class).externalize(new String(bytes, StandardCharsets.UTF_8)).getBytes(StandardCharsets.UTF_8);
-    }
-    return bytes;
-  }
-
-  private String capture(byte[] bytes, String type, int limit) {
-    int count = Math.min(bytes.length, limit);
+  private void capture(RequestRecord record, byte[] bytes, String type, String... fields) throws java.io.IOException {
     if (type != null && (type.contains("json") || type.startsWith("text/"))) {
-      return Utf8Capture.prefix(bytes, limit);
+      String text = new String(bytes, StandardCharsets.UTF_8);
+      for (String field : fields) BodyCapture.assign(record, field, text);
+      return;
     }
-    return "base64:" + Base64.getEncoder().encodeToString(Arrays.copyOf(bytes, count));
+    try (BodyCapture capture = new BodyCapture()) {
+      capture.write("base64:".getBytes(StandardCharsets.US_ASCII));
+      // Finalize base64 padding without closing the capture before ownership is transferred.
+      try (var encoded = Base64.getEncoder().wrap(new java.io.FilterOutputStream(capture) {
+        @Override public void write(byte[] b, int off, int len) throws java.io.IOException { out.write(b, off, len); }
+        @Override public void close() { }
+      })) { encoded.write(bytes); }
+      capture.finish(record, fields);
+    }
   }
 }

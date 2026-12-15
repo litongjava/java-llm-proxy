@@ -40,7 +40,11 @@ public class ManagementService {
   }
 
   public RequestRecord detail(String id) {
-    RequestRecord record = Aop.get(StorageService.class).detail(id);
+    return detail(id, null);
+  }
+
+  public RequestRecord detail(String id, java.util.function.Supplier<java.io.Writer> stream) {
+    RequestRecord record = Aop.get(StorageService.class).detail(id, stream);
     BusinessException.require(record != null, 404, "NOT_FOUND", "Request not found");
     return record;
   }
@@ -307,16 +311,8 @@ public class ManagementService {
       record.upstreamResponseBody = null;
       return;
     }
-    int limit = EnvUtils.getInt("proxy.capture.max-bytes", 4194304);
-    String originalRequest = Aop.get(RequestImageService.class).externalize(record.requestBody);
-    String requestBody = Utf8Capture.prefix(originalRequest, limit);
-    String responseBody = Utf8Capture.prefix(body, limit);
-    record.requestBody = requestBody;
-    record.upstreamRequestBody = requestBody;
-    record.requestTruncated = requestBody.length() < originalRequest.length();
-    record.responseBody = responseBody;
-    record.upstreamResponseBody = responseBody;
-    record.responseTruncated = responseBody.length() < body.length();
+    record.upstreamRequestBody = record.requestBody;
+    record.responseBody = record.upstreamResponseBody = body;
   }
 
   private void persistProbe(RequestRecord record) {

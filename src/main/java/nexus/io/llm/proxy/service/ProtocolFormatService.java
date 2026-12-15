@@ -69,50 +69,43 @@ public class ProtocolFormatService {
   }
 
   public void usage(RequestRecord record, String body) {
-    for (Kv event : events(body)) {
-      String responseModel = event.getStr("model");
-      if (responseModel == null) {
-        responseModel = asObject(event.get("message")).getStr("model");
-      }
-      if (responseModel == null) {
-        responseModel = asObject(event.get("response")).getStr("model");
-      }
-      if (responseModel == null) {
-        responseModel = event.getStr("modelVersion");
-      }
-      if (responseModel != null && !responseModel.isBlank()) {
-        record.responseModel = responseModel;
-      }
-      Kv usage = asObject(event.get("usage"));
-      if (usage.isEmpty()) {
-        usage = asObject(asObject(event.get("message")).get("usage"));
-      }
-      if (usage.isEmpty()) {
-        usage = asObject(asObject(event.get("response")).get("usage"));
-      }
-      if (usage.isEmpty()) {
-        Kv metadata = asObject(event.get("usageMetadata"));
-        if (!metadata.isEmpty()) {
-          usage = Aop.get(GeminiUsageService.class).openAi(metadata);
-        }
-      }
-      long input = number(usage, "prompt_tokens", "input_tokens", "promptTokenCount");
-      // Anthropic reports uncached input separately; our input total includes all input categories.
-      if (usage.containsKey("input_tokens") && !usage.containsKey("prompt_tokens")
-          && (usage.containsKey("cache_read_input_tokens") || usage.containsKey("cache_creation_input_tokens"))) {
-        input += number(usage, "cache_read_input_tokens") + number(usage, "cache_creation_input_tokens");
-      }
-      record.inputTokens = Math.max(record.inputTokens, input);
-      record.cacheCreationTokens = Math.max(record.cacheCreationTokens, number(usage, "cache_creation_input_tokens"));
-      record.outputTokens = Math.max(record.outputTokens, number(usage, "completion_tokens", "output_tokens", "candidatesTokenCount"));
-      record.cachedTokens = Math.max(record.cachedTokens, number(usage, "cache_read_input_tokens", "cachedContentTokenCount"));
-      record.cachedTokens = Math.max(record.cachedTokens, number(usage, "prompt_cache_hit_tokens"));
-      record.cachedTokens = Math.max(record.cachedTokens, number(asObject(usage.get("prompt_tokens_details")), "cached_tokens"));
-      record.cachedTokens = Math.max(record.cachedTokens, number(asObject(usage.get("input_tokens_details")), "cached_tokens"));
-      record.reasoningTokens = Math.max(record.reasoningTokens, number(usage, "thoughtsTokenCount", "reasoning_tokens"));
-      record.reasoningTokens = Math.max(record.reasoningTokens, number(asObject(usage.get("completion_tokens_details")), "reasoning_tokens"));
-      record.reasoningTokens = Math.max(record.reasoningTokens, number(asObject(usage.get("output_tokens_details")), "reasoning_tokens"));
+    for (Kv event : events(body)) usageEvent(record, event);
+  }
+
+  void usageEvent(RequestRecord record, Kv event) {
+    if (!event.containsKey("usage") && !event.containsKey("model") && !event.containsKey("message")
+        && !event.containsKey("response") && !event.containsKey("modelVersion") && !event.containsKey("usageMetadata")) return;
+    Kv message = asObject(event.get("message"));
+    Kv response = asObject(event.get("response"));
+    String responseModel = event.getStr("model");
+    if (responseModel == null) responseModel = message.getStr("model");
+    if (responseModel == null) responseModel = response.getStr("model");
+    if (responseModel == null) responseModel = event.getStr("modelVersion");
+    if (responseModel != null && !responseModel.isBlank()) record.responseModel = responseModel;
+    Kv usage = asObject(event.get("usage"));
+    if (usage.isEmpty()) usage = asObject(message.get("usage"));
+    if (usage.isEmpty()) usage = asObject(response.get("usage"));
+    if (usage.isEmpty()) {
+      Kv metadata = asObject(event.get("usageMetadata"));
+      if (metadata.isEmpty()) return;
+      usage = Aop.get(GeminiUsageService.class).openAi(metadata);
     }
+    long input = number(usage, "prompt_tokens", "input_tokens", "promptTokenCount");
+    // Anthropic reports uncached input separately; our input total includes all input categories.
+    if (usage.containsKey("input_tokens") && !usage.containsKey("prompt_tokens")
+        && (usage.containsKey("cache_read_input_tokens") || usage.containsKey("cache_creation_input_tokens"))) {
+      input += number(usage, "cache_read_input_tokens") + number(usage, "cache_creation_input_tokens");
+    }
+    record.inputTokens = Math.max(record.inputTokens, input);
+    record.cacheCreationTokens = Math.max(record.cacheCreationTokens, number(usage, "cache_creation_input_tokens"));
+    record.outputTokens = Math.max(record.outputTokens, number(usage, "completion_tokens", "output_tokens", "candidatesTokenCount"));
+    record.cachedTokens = Math.max(record.cachedTokens, number(usage, "cache_read_input_tokens", "cachedContentTokenCount"));
+    record.cachedTokens = Math.max(record.cachedTokens, number(usage, "prompt_cache_hit_tokens"));
+    record.cachedTokens = Math.max(record.cachedTokens, number(asObject(usage.get("prompt_tokens_details")), "cached_tokens"));
+    record.cachedTokens = Math.max(record.cachedTokens, number(asObject(usage.get("input_tokens_details")), "cached_tokens"));
+    record.reasoningTokens = Math.max(record.reasoningTokens, number(usage, "thoughtsTokenCount", "reasoning_tokens"));
+    record.reasoningTokens = Math.max(record.reasoningTokens, number(asObject(usage.get("completion_tokens_details")), "reasoning_tokens"));
+    record.reasoningTokens = Math.max(record.reasoningTokens, number(asObject(usage.get("output_tokens_details")), "reasoning_tokens"));
   }
 
   private void appendResponse(StringBuilder out, Kv event, boolean stream) {

@@ -73,15 +73,16 @@ public class ProxyAllocationTest extends TestCase {
     assertSame(original, Utf8Capture.prefix(original, bytes.length));
   }
 
-  public void testCapturedUpstreamPreservesWireAndTrimsPartialCharacter() throws Exception {
+  public void testCapturedUpstreamPreservesWireAcrossSpillAndClose() throws Exception {
     byte[] bytes = "a\ud83d\ude80z".getBytes(StandardCharsets.UTF_8);
     RequestRecord record = new RequestRecord();
     try (CapturedResponseBody captured = new CapturedResponseBody(ResponseBody.create(bytes, MediaType.get("application/json")), record, 3)) {
       assertEquals(new String(bytes, StandardCharsets.UTF_8), captured.string());
-      assertEquals("a", record.upstreamResponseBody);
-      assertTrue(record.responseTruncated);
+      assertFalse(record.responseTruncated);
     }
-    assertEquals("a", record.upstreamResponseBody);
+    try (var file = record.captures().get("upstreamResponseBody")) {
+      assertTrue(java.util.Arrays.equals(bytes, java.nio.channels.Channels.newInputStream(file.position(0)).readAllBytes()));
+    }
   }
 
   public void testNoPluginStreamStillSendsAndPersistsCapturedResponse() throws Exception {

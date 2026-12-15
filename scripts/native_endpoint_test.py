@@ -1,5 +1,6 @@
 """Verify native multimedia requests, credential-pinned tasks and raw binary capture."""
 import base64
+import http.client
 import json
 import subprocess
 import tempfile
@@ -15,7 +16,9 @@ def run():
     root = Path(__file__).resolve().parents[1]
     seen = []
     binary = b'\x00\xffRIFF\x80test\x00'
+    audio = binary * 300000
     class Upstream(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
         def log_message(self, *args): pass
         def respond(self, body, media='application/json'):
             self.send_response(200)
@@ -26,7 +29,7 @@ def run():
         def do_POST(self):
             body = self.rfile.read(int(self.headers['Content-Length']))
             seen.append((self.path, body, self.headers.get('Authorization'), self.headers.get('Content-Type')))
-            if self.path.endswith('/tts'): self.respond(binary, 'audio/wav')
+            if self.path.endswith('/tts'): self.respond(audio, 'audio/wav')
             elif '/videos' in self.path: self.respond(b'{"request_id":"video-test","status":"pending"}')
             elif '/interactions' in self.path: self.respond(b'{"id":"interaction-test","outputs":[{"text":"native interaction"}]}')
             else: self.respond(b'{"data":[{"b64_json":"aW1hZ2U="}]}')
@@ -65,9 +68,20 @@ def run():
             response,_=call('/openai/v1/videos/video-test/content',token='native-client')
             assert response==binary
             response,headers=call('/v1/tts',{'text':'hello'},token='native-client')
-            assert response==binary and headers['Content-Type']=='audio/wav'
-            detail=json.loads(call('/api/usage/detail?id='+headers['x-request-id'])[0])['data']
-            assert base64.b64decode(detail['responseBody'].removeprefix('base64:'))==binary
+            assert response==audio and headers['Content-Type']=='audio/wav'
+            path='/api/usage/detail?id='+headers['x-request-id']
+            connection=http.client.HTTPConnection('127.0.0.1',port,timeout=20)
+            try:
+                for mode in ('keep-alive','close'):
+                    connection.request('GET',path,headers={'Authorization':'Bearer native-admin','Connection':mode})
+                    if mode=='keep-alive': sock=connection.sock
+                    else: assert connection.sock is sock
+                    response=connection.getresponse()
+                    assert response.chunked and response.status==200
+                    detail=json.loads(response.read())['data']
+                    assert not detail['responseTruncated'] and detail['responseBody']==detail['upstreamResponseBody']
+                    assert base64.b64decode(detail['responseBody'].removeprefix('base64:'))==audio
+            finally: connection.close()
             call('/v1beta/interactions',{'model':'gemini-test','input':'hello'},token='native-client')
             assert seen[-1][0]=='/v1beta/interactions'
             assert json.loads(call('/v1beta/models',token='native-client')[0])['models']

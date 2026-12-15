@@ -1,11 +1,14 @@
 package nexus.io.llm.proxy.model;
 
 import lombok.Data;
+import java.nio.channels.FileChannel;
+import java.util.HashMap;
+import java.util.Map;
 
 import com.jfinal.kit.Kv;
 
 @Data
-public class RequestRecord {
+public class RequestRecord implements Cloneable {
   public String id;
   public long timestamp;
   public String method;
@@ -46,4 +49,26 @@ public class RequestRecord {
   public boolean requestTruncated;
   public boolean responseTruncated;
   public String error;
+
+  // Per-request ownership; never expose open files as JSON bean properties.
+  @lombok.Getter(lombok.AccessLevel.NONE) @lombok.Setter(lombok.AccessLevel.NONE)
+  private transient Map<String, FileChannel> files;
+
+  public void attach(String field, FileChannel file) {
+    if (files == null) files = new HashMap<>();
+    files.put(field, file);
+  }
+
+  public Map<String, FileChannel> captures() {
+    return files == null ? Map.of() : files;
+  }
+
+  /** Shallow copy for persistence; body strings and headers are never edited in place. */
+  public RequestRecord copy() {
+    try {
+      return (RequestRecord) super.clone();
+    } catch (CloneNotSupportedException impossible) {
+      throw new AssertionError(impossible);
+    }
+  }
 }

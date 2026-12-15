@@ -39,6 +39,24 @@ public class ReasoningIssuerServiceTest {
     return JsonUtils.toJsonWithLongAsNumber(payload).contains("opaque");
   }
 
+  @Test public void parsedEventsKeepReasoningOnlyForTheIssuingSession() {
+    Provider account = provider("proxy-1", "sk-a");
+    String issuer = service.issuer(account, "model");
+    for (String type : List.of("response.output_item.done", "response.completed", "response.incomplete")) {
+      Kv item = Kv.create().set("id", type).set("type", "reasoning");
+      Kv event = Kv.create().set("type", type);
+      if (type.equals("response.output_item.done")) event.set("item", item);
+      else event.set("response", Kv.create().set("output", List.of(item)));
+      service.observeEvent("session", issuer, event);
+      Kv same = payload(type);
+      service.filter(same, "responses", "session", account, "model");
+      assertTrue(hasEncrypted(same));
+      Kv foreign = payload(type);
+      service.filter(foreign, "responses", "other", account, "model");
+      assertFalse(hasEncrypted(foreign));
+    }
+  }
+
   @Test
   public void replaysOnlyToTheIssuingAccountAndModel() {
     Provider openai = provider("proxy-1", "sk-a");

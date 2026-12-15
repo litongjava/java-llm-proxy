@@ -42,6 +42,10 @@ final class OpenCodeGoService {
     Kv response;
     try { response = ProxyJson.parse(new String(body, StandardCharsets.UTF_8)); }
     catch (RuntimeException ignored) { return body; }
+    return modelError(response, body, model);
+  }
+
+  static byte[] modelError(Kv response, byte[] body, String model) {
     Kv error = ProxyJson.object(response.get("error"));
     if ("server_error".equals(error.get("type")) && error.get("code") == null
         && error.get("message") instanceof String message && message.startsWith("Model " + model + " isn't included in OpenCode Go.")) {

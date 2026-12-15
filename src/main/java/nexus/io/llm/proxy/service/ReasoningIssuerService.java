@@ -87,13 +87,18 @@ public class ReasoningIssuerService {
       } catch (RuntimeException error) {
         continue;
       }
-      String type = value.getStr("type");
-      if ("response.output_item.done".equals(type)) {
-        record(session, issuer, ProxyJson.object(value.get("item")));
-      } else if ("response.completed".equals(type) || "response.incomplete".equals(type)) {
-        for (Object item : ProxyJson.list(ProxyJson.object(value.get("response")).get("output"))) {
-          record(session, issuer, ProxyJson.object(item));
-        }
+      observeEvent(session, issuer, value);
+    }
+  }
+
+  void observeEvent(String session, String issuer, Kv value) {
+    if (session == null || session.isBlank()) return;
+    String type = value.getStr("type");
+    if ("response.output_item.done".equals(type)) {
+      record(session, issuer, ProxyJson.object(value.get("item")));
+    } else if ("response.completed".equals(type) || "response.incomplete".equals(type)) {
+      for (Object item : ProxyJson.list(ProxyJson.object(value.get("response")).get("output"))) {
+        record(session, issuer, ProxyJson.object(item));
       }
     }
   }

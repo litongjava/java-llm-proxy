@@ -15,25 +15,27 @@ public class CapturedResponseBody extends ResponseBody {
   private final BufferedSource source;
   public CapturedResponseBody(ResponseBody body, RequestRecord record, int limit) {
     original = body;
-    Utf8Capture capture = new Utf8Capture();
+    BodyCapture capture = new BodyCapture(limit);
     source = Okio.buffer(new ForwardingSource(body.source()) {
+      private boolean finished;
+      private void finish() {
+        if (!finished) {
+          finished = true;
+          capture.finish(record, "upstreamResponseBody");
+        }
+      }
+
       @Override
       public long read(Buffer sink, long count) throws IOException {
         long start = sink.size();
         long read = super.read(sink, count);
-        if (read > 0) {
-          long keep = Math.min(read, Math.max(0, limit - capture.size()));
-          Buffer copied = new Buffer();
-          sink.copyTo(copied, start, keep);
-          capture.write(copied.readByteArray());
-          record.responseTruncated |= keep < read;
-        }
-        if (read < 0) { record.upstreamResponseBody = capture.utf8(); }
+        if (read > 0) sink.copyTo(capture, start, read);
+        if (read < 0) finish();
         return read;
       }
       @Override
       public void close() throws IOException {
-        record.upstreamResponseBody = capture.utf8();
+        finish();
         super.close();
       }
     });

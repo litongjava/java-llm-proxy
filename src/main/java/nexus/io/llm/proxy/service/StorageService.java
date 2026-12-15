@@ -71,6 +71,16 @@ public class StorageService {
         statement.execute("CREATE INDEX IF NOT EXISTS requests_api_key_time ON requests(api_key, timestamp DESC)");
         statement.execute("CREATE TABLE IF NOT EXISTS usage_queue (id TEXT PRIMARY KEY)");
         statement.execute("""
+            CREATE TABLE IF NOT EXISTS request_body_chunks (
+              request_id TEXT NOT NULL, fields TEXT NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL,
+              PRIMARY KEY(request_id,fields,seq)
+            ) WITHOUT ROWID
+            """);
+        statement.execute("""
+            CREATE TRIGGER IF NOT EXISTS prune_request_bodies AFTER DELETE ON requests
+            BEGIN DELETE FROM request_body_chunks WHERE request_id=OLD.id; END
+            """);
+        statement.execute("""
             CREATE TABLE IF NOT EXISTS upstream_tasks (
               id TEXT NOT NULL, owner TEXT NOT NULL, body TEXT NOT NULL,
               PRIMARY KEY (id, owner)
@@ -197,11 +207,19 @@ public class StorageService {
   }
 
   public void record(RequestRecord record) {
+    try {
+      saveRecord(record);
+    } finally {
+      record.captures().values().forEach(BodyCapture::close);
+    }
+  }
+
+  private void saveRecord(RequestRecord record) {
     HeaderService.captureClientContext(record);
-    record.requestBody = requestImages.externalize(record.requestBody);
-    record.upstreamRequestBody = requestImages.externalize(record.upstreamRequestBody);
-    String body = JsonUtils.toJson(record);
-    RequestRecord summary = JsonUtils.parse(body, RequestRecord.class);
+    RequestRecord stored = record.copy();
+    RequestBodies bodies = new RequestBodies(record, stored, requestImages);
+    String body = JsonUtils.toJson(stored);
+    RequestRecord summary = record.copy();
     summary.requestBody = null;
     summary.upstreamRequestBody = null;
     summary.upstreamResponseBody = null;
@@ -221,13 +239,29 @@ public class StorageService {
           record.reasoningTokens, record.cacheCreationTokens, record.cost, JsonUtils.toJson(summary), body,
           record.originator, record.session_id, record.thread_id };
       bind(statement, Arrays.asList(values));
-      statement.executeUpdate();
+      if (bodies.empty()) {
+        statement.executeUpdate();
+      } else {
+        connection.setAutoCommit(false);
+        try {
+          statement.executeUpdate();
+          bodies.save(connection, record.id);
+          connection.commit();
+        } catch (Exception failure) {
+          connection.rollback();
+          throw failure;
+        }
+      }
     } catch (Exception e) {
       throw new IllegalStateException("Cannot save request record", e);
     }
   }
 
   public RequestRecord detail(String id) {
+    return detail(id, null);
+  }
+
+  RequestRecord detail(String id, java.util.function.Supplier<java.io.Writer> stream) {
     try (Connection connection = connection();
         PreparedStatement statement = connection.prepareStatement("SELECT body FROM requests WHERE id=?")) {
       statement.setString(1, id);
@@ -235,6 +269,7 @@ public class StorageService {
         if (!result.next()) return null;
         RequestRecord record = JsonUtils.parse(result.getString(1), RequestRecord.class);
         HeaderService.fillDclSessionIds(record);
+        RequestBodies.restore(connection, record, stream);
         return record;
       }
     } catch (Exception e) {

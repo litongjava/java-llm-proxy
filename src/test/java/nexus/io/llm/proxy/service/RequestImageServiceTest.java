@@ -124,6 +124,11 @@ public class RequestImageServiceTest {
       assertTrue(loaded.requestBody.contains("request-images/"));
       assertFalse(loaded.requestBody.contains("base64"));
       assertEquals(loaded.requestBody, loaded.upstreamRequestBody);
+      var json = new java.io.StringWriter();
+      storage.detail(record.id, () -> json);
+      var original = JSON.parseObject(json.toString()).getJSONObject("data");
+      assertEquals(record.requestBody, original.getString("requestBody"));
+      assertEquals(record.upstreamRequestBody, original.getString("upstreamRequestBody"));
       assertNull(storage.queuedUsage(1).get(0).requestBody);
       try (var connection = java.sql.DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db"));
           var statement = connection.createStatement();
