@@ -17,7 +17,6 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONException;
-import com.alibaba.fastjson2.TypeReference;
 import com.jfinal.kit.Kv;
 import nexus.io.jfinal.aop.Aop;
 import nexus.io.llm.proxy.model.Provider;
@@ -44,7 +43,6 @@ public class ProxyWebSocketService {
   private static final Logger LOG = LoggerFactory.getLogger(ProxyWebSocketService.class);
   private static final ResponsesWebSocketSupport SUPPORT = ResponsesWebSocketSupport.INSTANCE;
   private static final long FIRST_EVENT_NANOS = TimeUnit.SECONDS.toNanos(5);
-  private static final java.lang.reflect.Type INPUT_TYPE = new TypeReference<Map<String, Object>>() {}.getType();
   private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1,
       Thread.ofPlatform().daemon().name("proxy-websocket-cleanup").factory());
   private final ConcurrentHashMap<ChannelContext, Session> sessions = new ConcurrentHashMap<>();
@@ -81,7 +79,7 @@ public class ProxyWebSocketService {
         byte[] ascii = body != null && !session.realtime && RequestImageService.plainAscii(body) ? body : null;
         String original = body != null && ascii == null ? new String(body, StandardCharsets.UTF_8) : text;
         try {
-          input = ascii == null ? ProxyJson.parse(original) : ProxyJson.object(JsonUtils.parse(ascii, INPUT_TYPE));
+          input = ascii == null ? ProxyJson.parse(original) : ProxyJson.parseBytes(ascii);
         } catch (JSONException | IllegalArgumentException invalid) {
           session.error(400, "invalid_request_error", "Invalid JSON body", null);
           return;

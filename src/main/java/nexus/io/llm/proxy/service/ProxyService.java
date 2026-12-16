@@ -407,12 +407,17 @@ public class ProxyService {
         bytes = OpenCodeGoService.modelError(bytes, record.model);
       }
       if (contentType.contains("json")) {
-        String json = bytes == original && captured != null && captured.capturedAll(record, bytes.length)
-            && record.upstreamResponseBody != null ? record.upstreamResponseBody : new String(bytes, StandardCharsets.UTF_8);
-        if (bufferedResponse != null) {
-          Aop.get(ReasoningIssuerService.class).observeBody(issuerSession, issuerIdentity, bytes.length, json);
+        ReasoningIssuerService issuers = bufferedResponse == null ? null : Aop.get(ReasoningIssuerService.class);
+        Kv event = issuers == null ? null : issuers.observeBuffered(issuerSession, issuerIdentity, bytes);
+        ProtocolFormatService format = Aop.get(ProtocolFormatService.class);
+        if (event != null) {
+          format.usageEvent(record, event);
+        } else {
+          String json = bytes == original && captured != null && captured.capturedAll(record, bytes.length)
+              && record.upstreamResponseBody != null ? record.upstreamResponseBody : new String(bytes, StandardCharsets.UTF_8);
+          if (issuers != null) issuers.observeBody(issuerSession, issuerIdentity, bytes.length, json);
+          format.usage(record, json);
         }
-        Aop.get(ProtocolFormatService.class).usage(record, json);
       }
       byte[] pluginResponse = upstream.isSuccessful() && contentType.contains("json")
           ? hooks.transformResponse(bytes, upstreamProtocol, record, request.getBodyString(), executedPayload)

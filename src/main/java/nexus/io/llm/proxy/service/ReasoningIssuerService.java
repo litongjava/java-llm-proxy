@@ -13,6 +13,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import com.jfinal.kit.Kv;
 import nexus.io.llm.proxy.model.Provider;
 import nexus.io.tio.http.common.sse.SseFrameReader;
+import nexus.io.tio.utils.json.FastJson2;
+import nexus.io.tio.utils.json.Json;
+import nexus.io.tio.utils.json.MixedJson;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 
@@ -114,12 +117,47 @@ public class ReasoningIssuerService {
   void observeBody(String session, String issuer, int length, String json) {
     if (length > MAX_RECORDED_BODY || session == null || session.isBlank()) return;
     try {
-      Kv value = ProxyJson.parse(json);
-      for (Object item : ProxyJson.list(value.get("output"))) {
-        record(session, issuer, ProxyJson.object(item));
-      }
+      observeOutput(session, issuer, ProxyJson.parse(json));
     } catch (RuntimeException ignored) {
       // Not JSON; leave it untouched.
+    }
+  }
+
+  // Use the issuer's typed map for metering too, but never treat an SSE envelope as a response object.
+  Kv observeBuffered(String session, String issuer, byte[] bytes) {
+    if (bytes.length > MAX_RECORDED_BODY || session == null || session.isBlank()) return null;
+    Class<?> parser = Json.getJson().getClass();
+    if ((parser != MixedJson.class && parser != FastJson2.class) || !plainObject(bytes)) return null;
+    try {
+      Kv value = ProxyJson.parseBytes(bytes);
+      observeOutput(session, issuer, value);
+      return value;
+    } catch (RuntimeException ignored) {
+      return null;
+    }
+  }
+
+  // Keep the original readers for references, escapes, non-ASCII and incomplete objects.
+  // The typed reader can accept a missing outer brace that the usage reader rejects.
+  private static boolean plainObject(byte[] bytes) {
+    if (bytes.length < 2 || bytes[0] != '{' || bytes[bytes.length - 1] != '}') return false;
+    boolean quoted = false;
+    int depth = 0;
+    for (byte b : bytes) {
+      if (b < 0 || b == '\\' || b == '$') return false;
+      if (b == '"') quoted = !quoted;
+      else if (!quoted) {
+        if (b == '{') depth++;
+        else if (b == '}') depth--;
+        else if (b == '\'' || b == '/') return false;
+      }
+    }
+    return depth == 0 && !quoted;
+  }
+
+  private void observeOutput(String session, String issuer, Kv value) {
+    for (Object item : ProxyJson.list(value.get("output"))) {
+      record(session, issuer, ProxyJson.object(item));
     }
   }
 

@@ -69,6 +69,31 @@ public class ReasoningIssuerServiceTest {
     }
   }
 
+  @Test public void bufferedObjectSharesTypedOutputAndNestedUsageOnlyForPlainResponses() {
+    Provider account = provider("proxy-1", "sk-a");
+    String issuer = service.issuer(account, "model");
+    String json = "{\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_ascii\",\"text\":\"a}b\"}],"
+        + "\"model\":\"actual\",\"usage\":{\"input_tokens\":17,\"output_tokens_details\":{\"reasoning_tokens\":3}}}";
+    byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+    Kv parsed = service.observeBuffered("same", issuer, bytes);
+    var record = new nexus.io.llm.proxy.model.RequestRecord();
+    new ProtocolFormatService().usageEvent(record, parsed);
+    assertEquals("actual", record.responseModel);
+    assertEquals(17, record.inputTokens);
+    assertEquals(3, record.reasoningTokens);
+    assertNull(service.observeBuffered(" ", issuer, bytes));
+    assertNull(service.observeBuffered("other", issuer, new byte[8 * 1024 * 1024 + 1]));
+    for (String fallback : List.of("data: " + json, "\ufeff" + json, json.substring(0, json.length() - 1),
+        json.replace("actual", "中"), json.replace("actual", "\\u4e2d"), json.replace("actual", "$ref"), "{bad}")) {
+      assertNull(service.observeBuffered("other", issuer, fallback.getBytes(StandardCharsets.UTF_8)));
+    }
+    for (String session : List.of("same", "other")) {
+      Kv request = payload("rs_ascii");
+      service.filter(request, "responses", session, account, "model");
+      assertEquals("same".equals(session), hasEncrypted(request));
+    }
+  }
+
   @Test public void parsedEventsKeepReasoningOnlyForTheIssuingSession() {
     Provider account = provider("proxy-1", "sk-a");
     String issuer = service.issuer(account, "model");
