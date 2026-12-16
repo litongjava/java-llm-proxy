@@ -47,6 +47,24 @@ public class CapturedResponseBody extends ResponseBody {
     });
   }
 
+  // bytes() has already finalized the upstream capture. A consumed prefix or a failed
+  // spill makes it unsuitable as a copy of the returned bytes.
+  boolean capturedAll(RequestRecord record, int length) {
+    return finished && received == length && !record.responseTruncated;
+  }
+
+  boolean shareBuffered(RequestRecord record, byte[] original, byte[] delivered) {
+    // Converters and interceptors return a new array, even for same-length edits.
+    if (original != delivered || !capturedAll(record, original.length)) return false;
+    var file = record.captures().get("upstreamResponseBody");
+    var buffer = record.bufferedResponses().get("upstreamResponseBody");
+    if (file != null) record.attach("responseBody", file);
+    else if (buffer != null) record.attachResponse("responseBody", buffer);
+    else if (record.upstreamResponseBody != null) record.responseBody = record.upstreamResponseBody;
+    else return false;
+    return true;
+  }
+
   // A content-type peek is safe, but not a provider that already consumed a prefix.
   boolean claimStream() {
     if (finished || received != source.getBuffer().size()) return false;

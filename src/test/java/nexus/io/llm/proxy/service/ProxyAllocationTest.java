@@ -108,6 +108,38 @@ public class ProxyAllocationTest extends TestCase {
     }
   }
 
+  public void testBufferedResponseSharesOnlyUnchangedCompleteCaptures() throws Exception {
+    String wire = "{\"text\":\"" + "中🙂".repeat(12000) + "\"}";
+    for (int limit : new int[] { 32, BodyCapture.INLINE }) {
+      for (boolean stream : new boolean[] { false, true }) {
+        RequestRecord record = new RequestRecord();
+        record.stream = stream;
+        try (var body = new CapturedResponseBody(ResponseBody.create(wire, MediaType.get("application/json")), record, limit)) {
+          assertTrue(body.source().peek().request(1));
+          byte[] original = body.bytes();
+          byte[] changed = original.clone();
+          changed[2] = 'T';
+          assertFalse(body.shareBuffered(record, original, changed));
+          record.responseTruncated = true;
+          assertFalse(body.shareBuffered(record, original, original));
+          record.responseTruncated = false;
+          assertTrue(body.shareBuffered(record, original, original));
+          if (limit == 32) {
+            assertSame(record.captures().get("upstreamResponseBody"), record.captures().get("responseBody"));
+            assertEquals(wire, fileText(record, "responseBody"));
+          } else if (stream) {
+            var buffer = record.bufferedResponses().get("responseBody");
+            assertSame(record.bufferedResponses().get("upstreamResponseBody"), buffer);
+            assertEquals(wire, buffer.toString(StandardCharsets.UTF_8));
+          } else {
+            assertSame(record.upstreamResponseBody, record.responseBody);
+            assertEquals(wire, record.responseBody);
+          }
+        } finally { record.captures().values().forEach(BodyCapture::close); }
+      }
+    }
+  }
+
   public void testNoPluginStreamStillSendsAndPersistsCapturedResponse() throws Exception {
     String wire = "data: {\"text\":\"\u4e2d\ud83d\ude80\"}\n\ndata: [DONE]\n\n";
     byte[] bytes = wire.getBytes(StandardCharsets.UTF_8);
@@ -219,7 +251,9 @@ public class ProxyAllocationTest extends TestCase {
     try (var body = new CapturedResponseBody(ResponseBody.create(wire, MediaType.get("text/event-stream")), record, 4096)) {
       body.source().skip(15);
       assertFalse(body.claimStream());
-      assertEquals("data: later\n\n", body.string());
+      byte[] suffix = body.source().readByteArray();
+      assertEquals("data: later\n\n", new String(suffix, StandardCharsets.UTF_8));
+      assertFalse(body.shareBuffered(record, suffix, suffix));
     }
     assertEquals(wire, record.upstreamResponseBody);
   }

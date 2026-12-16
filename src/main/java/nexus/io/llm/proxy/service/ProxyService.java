@@ -399,12 +399,16 @@ public class ProxyService {
       return response;
     }
     try (upstream) {
-      byte[] bytes = bufferedResponse != null ? bufferedResponse : upstream.body() == null ? new byte[0] : upstream.body().bytes();
+      byte[] original = bufferedResponse != null ? bufferedResponse
+          : upstream.body() == null ? new byte[0] : upstream.body().bytes();
+      CapturedResponseBody captured = upstream.body() instanceof CapturedResponseBody source ? source : null;
+      byte[] bytes = original;
       if (openCodeGo && upstream.code() == 400 && contentType.contains("json")) {
         bytes = OpenCodeGoService.modelError(bytes, record.model);
       }
       if (contentType.contains("json")) {
-        String json = new String(bytes, StandardCharsets.UTF_8);
+        String json = bytes == original && captured != null && captured.capturedAll(record, bytes.length)
+            && record.upstreamResponseBody != null ? record.upstreamResponseBody : new String(bytes, StandardCharsets.UTF_8);
         if (bufferedResponse != null) {
           Aop.get(ReasoningIssuerService.class).observeBody(issuerSession, issuerIdentity, bytes.length, json);
         }
@@ -441,7 +445,7 @@ public class ProxyService {
       });
       record.responseHeaders = HeaderService.redact(modifiedHeaders);
       response.setBody(bytes);
-      if (settings.captureBodies) {
+      if (settings.captureBodies && (captured == null || !captured.shareBuffered(record, original, bytes))) {
         BodyCapture capture = new BodyCapture(captureLimit);
         capture.write(bytes);
         capture.finish(record, "responseBody");
