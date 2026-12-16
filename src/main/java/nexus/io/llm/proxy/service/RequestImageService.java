@@ -1,10 +1,12 @@
 package nexus.io.llm.proxy.service;
 
 import com.alibaba.fastjson2.JSON;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.*;
+import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.util.*;
-import java.io.IOException;
 import nexus.io.tio.utils.environment.EnvUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,7 +88,7 @@ public class RequestImageService {
           changed[0] = true;
           return placeholder(text.substring(5, separator), text.length() - separator - 8);
         }
-        String path = save(text.substring(5, separator), text.substring(separator + 8));
+        String path = save(text.substring(5, separator), text, separator + 8);
         if (path != null) { changed[0] = true; return path; }
       }
     } else if (value instanceof Map<?, ?> raw) {
@@ -104,7 +106,7 @@ public class RequestImageService {
       }
       if ("image".equals(map.get("type")) && map.get("source") instanceof Map<?, ?> source
           && "base64".equals(source.get("type"))) {
-        String path = save(source.get("media_type"), source.get("data"));
+        String path = save(source.get("media_type"), source.get("data"), 0);
         if (path != null) { map.put("source", new LinkedHashMap<>(Map.of("type", "url", "url", path))); changed[0] = true; }
       } else if (map.get("source") instanceof Map<?, ?> source && "base64".equals(source.get("type"))) {
         omitData(source, source.get("media_type"), changed);
@@ -112,7 +114,7 @@ public class RequestImageService {
       for (String key : List.of("inlineData", "inline_data")) {
         if (map.get(key) instanceof Map<?, ?> inline) {
           Object mime = inline.containsKey("mimeType") ? inline.get("mimeType") : inline.get("mime_type");
-          String path = save(mime, inline.get("data"));
+          String path = save(mime, inline.get("data"), 0);
           if (path != null) {
             boolean camel = key.equals("inlineData");
             map.remove(key);
@@ -145,8 +147,8 @@ public class RequestImageService {
     return OMITTED + label + ", " + length + " base64 chars]";
   }
 
-  private String save(Object mime, Object data) {
-    try { return saveImage(mime, data); }
+  private String save(Object mime, Object data, int offset) {
+    try { return saveImage(mime, data, offset); }
     catch (Exception error) {
       // A failed image write must not restore unrelated audio or video into the log.
       log.warn("Cannot externalize captured image ({})", error.getClass().getSimpleName());
@@ -154,25 +156,49 @@ public class RequestImageService {
     }
   }
 
-  private String saveImage(Object mime, Object data) throws Exception {
+  private String saveImage(Object mime, Object data, int offset) throws Exception {
     if (!(mime instanceof String type) || !type.matches("image/(png|jpeg|jpg|gif|webp|avif)")
         || !(data instanceof String encoded)) return null;
-    byte[] bytes;
-    try { bytes = Base64.getDecoder().decode(encoded.replaceAll("\\s", "")); }
-    catch (IllegalArgumentException invalid) { return null; }
-    if (bytes.length == 0) return null;
-    String name = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)) + "." + type.substring(6);
+    // Hash before touching disk: a repeated image should not rewrite a temporary file.
+    MessageDigest digest = MessageDigest.getInstance("SHA-256");
+    try {
+      if (!decode(encoded, offset, new DigestOutputStream(OutputStream.nullOutputStream(), digest))) return null;
+    } catch (IllegalArgumentException invalid) { return null; }
+    String name = HexFormat.of().formatHex(digest.digest()) + "." + type.substring(6);
     Files.createDirectories(directory);
     Path target = directory.resolve(name);
     if (!Files.exists(target)) {
       Path temporary = Files.createTempFile(directory, ".image-", ".tmp");
       try {
-        Files.write(temporary, bytes);
+        try (OutputStream out = Files.newOutputStream(temporary)) { decode(encoded, offset, out); }
         try { Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE); }
         catch (AtomicMoveNotSupportedException unsupported) { Files.move(temporary, target); }
         catch (FileAlreadyExistsException concurrent) { /* Identical content already persisted. */ }
       } finally { Files.deleteIfExists(temporary); }
     }
     return "request-images/" + name;
+  }
+
+  private static boolean decode(String text, int offset, OutputStream out) throws IOException {
+    byte[] input = new byte[Math.min(65536, text.length() - offset)];
+    byte[] output = new byte[(input.length + 3) / 4 * 3];
+    boolean written = false, padded = false;
+    while (offset < text.length()) {
+      int n = 0;
+      while (offset < text.length() && n < input.length) {
+        char c = text.charAt(offset++);
+        if (c == ' ' || (c >= '\t' && c <= '\r')) continue; // Same ASCII whitespace as regex \s.
+        if (c > 127) throw new IllegalArgumentException();
+        input[n++] = (byte) c;
+      }
+      if (n == 0) break;
+      // Full blocks end on a quartet. Only the last one may contain padding.
+      if (padded) throw new IllegalArgumentException();
+      int size = Base64.getDecoder().decode(n == input.length ? input : Arrays.copyOf(input, n), output);
+      out.write(output, 0, size);
+      written = true;
+      padded = input[n - 1] == '=';
+    }
+    return written;
   }
 }

@@ -87,6 +87,37 @@ public class RequestImageServiceTest {
     assertEquals(stored, Utf8Capture.prefix(stored, 4194304));
   }
 
+  @Test public void imageDecodingPreservesWhitespacePaddingAndBlockBoundaries() throws Exception {
+    RequestImageService service = new RequestImageService(temporary.getRoot().toPath());
+    for (int size = 49150; size <= 49155; size++) {
+      byte[] bytes = new byte[size];
+      new Random(size).nextBytes(bytes);
+      String encoded = Base64.getEncoder().encodeToString(bytes);
+      String spaced = encoded.substring(0, 65535) + " \t\r\n\f\u000b" + encoded.substring(65535) + "\n";
+      String path = null;
+      for (String data : List.of(spaced, encoded.replace("=", ""), encoded)) {
+        String body = JSON.toJSONString(Map.of("url", "data:image/jpeg;base64," + data));
+        String stored = JSON.parseObject(service.externalize(body)).getString("url");
+        assertArrayEquals(bytes, service.read(stored));
+        if (path != null) assertEquals(path, stored);
+        path = stored;
+      }
+    }
+    try (var files = Files.list(temporary.getRoot().toPath().resolve("request-images"))) { assertEquals(6, files.count()); }
+  }
+
+  @Test public void rejectsMalformedImageEvenAfterACompleteBlock() {
+    Path root = temporary.getRoot().toPath();
+    RequestImageService service = new RequestImageService(root);
+    String block = "QUJD".repeat(16383);
+    for (String data : List.of("", " \t", block + "QQ== \nQUJD", block + "QUI=Q", block + "QUJDQ",
+        block + "QUJD==", block + "QQ=", block + "QUJ\u0144", block + "QUJ\u00a0D")) {
+      String body = JSON.toJSONString(Map.of("url", "data:image/png;base64," + data));
+      assertEquals(body, service.externalize(body));
+    }
+    assertFalse(Files.exists(root.resolve("request-images")));
+  }
+
   @Test public void invalidOrUnsupportedInputsRemainUnchanged() throws Exception {
     RequestImageService service = new RequestImageService(temporary.getRoot().toPath());
     for (String body : List.of("{broken", "{\"url\":\"https://example.com/image.png\"}",
