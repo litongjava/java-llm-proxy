@@ -89,11 +89,12 @@ public class LogServiceTest {
     }
     var file = record.captures().get("responseBody");
     assertSame(file, record.captures().get("upstreamResponseBody"));
-    StorageService storage = new StorageService();
-    storage.record(record, 1, logs);
-    assertFalse(file.isOpen());
-    assertNull(record.responseBody);
-    assertEquals(text, storage.detail(record.id).responseBody);
+    try (var storage = new StorageService()) {
+      storage.record(record, 1, logs);
+      assertFalse(file.isOpen());
+      assertNull(record.responseBody);
+      assertEquals(text, storage.detail(record.id).responseBody);
+    }
     var saved = com.alibaba.fastjson2.JSON.parseObject(logs.error("error-123456.log"));
     assertEquals(text, saved.getString("responseBody"));
     assertEquals(text, saved.getString("upstreamResponseBody"));

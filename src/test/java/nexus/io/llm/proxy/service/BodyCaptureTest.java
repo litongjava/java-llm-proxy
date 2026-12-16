@@ -30,7 +30,33 @@ public class BodyCaptureTest {
     record.status = 200;
   }
 
-  @After public void restoreDirectory() { EnvUtils.set("proxy.data-dir", previous); }
+  @After public void restoreDirectory() {
+    EnvUtils.set("proxy.data-dir", previous);
+    if (storage != null) storage.close();
+  }
+
+  @Test public void parallelRecordsAreReadableBeforeAndAfterWriterShutdown() throws Exception {
+    try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      var writes = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+      for (int i = 0; i < 16; i++) {
+        var item = new RequestRecord();
+        item.id = "parallel-" + i;
+        item.timestamp = System.currentTimeMillis();
+        item.responseBody = i % 2 == 0 ? text + i : item.id;
+        writes.add(pool.submit(() -> {
+          storage.record(item, 1, null);
+          assertEquals(item.responseBody, storage.detail(item.id).responseBody);
+        }));
+      }
+      for (var write : writes) write.get(20, java.util.concurrent.TimeUnit.SECONDS);
+    }
+    storage.close();
+    assertFalse(new java.io.File(folder.getRoot(), "proxy.db-wal").exists());
+    try (var reopened = new StorageService()) {
+      assertEquals(16, reopened.queuedUsage(20).size());
+      assertEquals(text + 10, reopened.detail("parallel-10").responseBody);
+    }
+  }
 
   private void capture(String field, String value, int step) {
     byte[] bytes = value.getBytes(UTF_8);
@@ -156,7 +182,9 @@ public class BodyCaptureTest {
       try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement()) {
         sql.execute("PRAGMA encoding='" + encoding + "'");
         sql.execute("CREATE TABLE existing(id INTEGER)");
-        var store = new StorageService();
+      }
+      try (var store = new StorageService(); var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db"));
+          var sql = db.createStatement()) {
         record.requestBody = record.upstreamRequestBody = original;
         store.record(record);
         try (var rows = sql.executeQuery("SELECT typeof(body),json_valid(body),body FROM requests")) {

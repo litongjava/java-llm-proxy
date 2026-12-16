@@ -232,9 +232,8 @@ public class RequestImageServiceTest {
   @Test public void persistsRelativePathsInSqliteAndKeepsUsageSummarySmall() throws Exception {
     String previous = nexus.io.tio.utils.environment.EnvUtils.get("proxy.data-dir");
     Path root = temporary.getRoot().toPath();
-    try {
-      nexus.io.tio.utils.environment.EnvUtils.set("proxy.data-dir", root.toString());
-      StorageService storage = new StorageService();
+    nexus.io.tio.utils.environment.EnvUtils.set("proxy.data-dir", root.toString());
+    try (StorageService storage = new StorageService()) {
       RequestRecord record = new RequestRecord();
       record.id = "image-persistence"; record.path = "/v1/responses";
       record.requestBody = "{\"image_url\":\"data:image/png;base64,aGVsbG8=\"}";

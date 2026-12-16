@@ -37,8 +37,8 @@ public class ProxyWebSocketServiceTest {
     String previous = EnvUtils.get("proxy.data-dir");
     var root = folder.getRoot().toPath();
     EnvUtils.set("proxy.data-dir", root.toString());
-    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement()) {
-      StorageService storage = new StorageService();
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement();
+        StorageService storage = new StorageService()) {
       RequestRecord record = new RequestRecord();
       record.id = "inline";
       record.timestamp = 1800000000123L;
@@ -66,8 +66,8 @@ public class ProxyWebSocketServiceTest {
     String previous = EnvUtils.get("proxy.data-dir");
     var root = folder.getRoot().toPath();
     EnvUtils.set("proxy.data-dir", root.toString());
-    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement()) {
-      StorageService storage = new StorageService();
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement();
+        StorageService storage = new StorageService()) {
       RequestRecord record = new RequestRecord();
       record.id = "shared";
       record.requestBody = "r".repeat(65536);
@@ -111,8 +111,8 @@ public class ProxyWebSocketServiceTest {
     String previous = EnvUtils.get("proxy.data-dir");
     var root = folder.getRoot().toPath();
     EnvUtils.set("proxy.data-dir", root.toString());
-    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement()) {
-      StorageService storage = new StorageService();
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement();
+        StorageService storage = new StorageService()) {
       RequestRecord record = new RequestRecord();
       record.responseBody = record.upstreamResponseBody = "r".repeat(65536);
       for (int size : new int[]{32767, 32768, 65535}) {
@@ -137,8 +137,8 @@ public class ProxyWebSocketServiceTest {
     String previous = EnvUtils.get("proxy.data-dir");
     var root = folder.getRoot().toPath();
     EnvUtils.set("proxy.data-dir", root.toString());
-    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement()) {
-      StorageService storage = new StorageService();
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement();
+        StorageService storage = new StorageService()) {
       RequestRecord record = new RequestRecord();
       record.id = "large";
       byte[] random = new byte[900000];

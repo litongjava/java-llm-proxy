@@ -16,9 +16,8 @@ public class WebUsageTest {
   public void aggregatesJavaRequestRecordsForTheWebConsole() throws Exception {
     Path directory = Files.createTempDirectory("web-usage");
     String previous = EnvUtils.get("proxy.data-dir");
-    try {
-      EnvUtils.set("proxy.data-dir", directory.toString());
-      StorageService storage = new StorageService();
+    EnvUtils.set("proxy.data-dir", directory.toString());
+    try (StorageService storage = new StorageService()) {
       storage.record(record("web-1", 1_700_000_000_000L, 200, "gpt-a", "openai", "client-a",
           100, 50, 20, 5, 10, 1_000, 200, 0.001));
       storage.record(record("web-2", 1_700_000_060_000L, 500, "gpt-a", "openai", "client-a",

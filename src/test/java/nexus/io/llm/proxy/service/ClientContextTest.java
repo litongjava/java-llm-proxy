@@ -98,15 +98,16 @@ public class ClientContextTest {
     String previous = nexus.io.tio.utils.environment.EnvUtils.get("proxy.data-dir");
     try {
       nexus.io.tio.utils.environment.EnvUtils.set("proxy.data-dir", directory.toString());
-      StorageService storage = new StorageService();
       RequestRecord record = new RequestRecord();
       record.id = "context-test";
       record.timestamp = 1000;
       record.status = 200;
       record.requestHeaders = Kv.create().set("originator", "codex-tui")
           .set("x-claude-code-session-id", "session-1").set("thread-id", "thread-1");
-      storage.record(record);
-      storage = new StorageService();
+      try (var writer = new StorageService()) {
+        writer.record(record);
+      }
+      StorageService storage = new StorageService();
       assertEquals("session-1", storage.detail(record.id).session_id);
       assertEquals("thread-1", storage.queuedUsage(10).get(0).thread_id);
       nexus.io.llm.proxy.model.UsageQuery query = new nexus.io.llm.proxy.model.UsageQuery();

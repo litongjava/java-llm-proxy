@@ -6,6 +6,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -22,6 +23,7 @@ import java.time.format.DateTimeFormatter;
 import nexus.io.llm.proxy.model.RecentRequestBucket;
 import nexus.io.llm.proxy.model.UpstreamTask;
 import com.jfinal.kit.Kv;
+import nexus.io.db.utils.JdbcSingleWriter;
 import nexus.io.llm.proxy.model.ProxySettings;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.llm.proxy.model.UsageQuery;
@@ -29,9 +31,10 @@ import nexus.io.llm.proxy.model.WebUsageQuery;
 import nexus.io.tio.utils.environment.EnvUtils;
 import nexus.io.tio.utils.json.JsonUtils;
 
-public class StorageService {
+public class StorageService implements AutoCloseable {
   private final String url;
   private final Properties connectionOptions = new Properties();
+  private final JdbcSingleWriter recordWriter = new JdbcSingleWriter(this::connection);
   private final RequestImageService requestImages;
   private final boolean utf8Database;
 
@@ -111,6 +114,14 @@ public class StorageService {
 
   private Connection connection() throws Exception {
     return DriverManager.getConnection(url, connectionOptions);
+  }
+
+  @Override public void close() {
+    try {
+      recordWriter.close();
+    } catch (SQLException e) {
+      throw new IllegalStateException("Cannot close request writer", e);
+    }
   }
 
   public void saveTask(UpstreamTask task) throws Exception {
@@ -245,30 +256,26 @@ public class StorageService {
     summary.requestHeaders = null;
     summary.upstreamRequestHeaders = null;
     summary.responseHeaders = null;
-    try (Connection connection = connection();
-        PreparedStatement statement = connection.prepareStatement(utf8 ? INSERT_UTF8 : INSERT_TEXT)) {
+    try {
       Object[] values = { record.id, record.timestamp, record.model, record.provider, record.apiKeyName, record.source,
           record.status, record.durationMs, record.inputTokens, record.outputTokens, record.cachedTokens,
           record.reasoningTokens, record.cacheCreationTokens, record.cost, JsonUtils.toJson(summary), body,
           record.originator, record.session_id, record.thread_id };
-      bind(statement, Arrays.asList(values));
-      if (bodies.empty()) {
-        statement.executeUpdate();
-      } else {
-        connection.setAutoCommit(false);
-        try {
+      recordWriter.execute(connection -> {
+        try (PreparedStatement statement = connection.prepareStatement(utf8 ? INSERT_UTF8 : INSERT_TEXT)) {
+          bind(statement, Arrays.asList(values));
+          if (!bodies.empty()) connection.setAutoCommit(false);
           statement.executeUpdate();
-          bodies.save(connection, record.id);
-          connection.commit();
-        } catch (Exception failure) {
-          connection.rollback();
-          throw failure;
+          if (!bodies.empty()) {
+            bodies.save(connection, record.id);
+            connection.commit();
+            connection.setAutoCommit(true);
+          }
         }
-      }
-      // Write the log after commit but before closing the spill files. Purge in a separate transaction.
-      if (!connection.getAutoCommit()) connection.setAutoCommit(true);
+      });
+      // Keep error file I/O outside the writer lock and purge only after the record commits.
       if (errors != null) errors.recordError(record);
-      if (retentionDays != null) prune(connection, retentionDays);
+      if (retentionDays != null) recordWriter.execute(connection -> prune(connection, retentionDays));
     } catch (IllegalStateException e) {
       throw e;
     } catch (Exception e) {

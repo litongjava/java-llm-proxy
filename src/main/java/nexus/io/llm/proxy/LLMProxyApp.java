@@ -9,6 +9,7 @@ import nexus.io.jfinal.aop.Aop;
 import nexus.io.llm.proxy.service.CodexModelService;
 import nexus.io.llm.proxy.service.LogService;
 import nexus.io.llm.proxy.service.PluginCommandService;
+import nexus.io.llm.proxy.service.StorageService;
 import nexus.io.tio.utils.environment.EnvUtils;
 
 public class LLMProxyApp {
@@ -26,6 +27,7 @@ public class LLMProxyApp {
     Runtime.getRuntime().addShutdownHook(new Thread(businessExecutor::shutdownNow, "proxy-request-shutdown"));
 
     TioApplication.run(LLMProxyApp.class, new LLMProxyConfig(), args);
+    Runtime.getRuntime().addShutdownHook(new Thread(Aop.get(StorageService.class)::close, "proxy-storage-shutdown"));
     try {
       Integer exitCode = Aop.get(PluginCommandService.class).execute(args);
       if (exitCode != null) {
