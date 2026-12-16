@@ -15,6 +15,7 @@ import nexus.io.llm.proxy.model.Provider;
 import nexus.io.llm.proxy.model.ProxySettings;
 import nexus.io.tio.core.ChannelContext;
 import nexus.io.tio.http.common.HttpResponse;
+import nexus.io.tio.http.common.sse.SseFrameReader;
 import java.io.ByteArrayOutputStream;
 
 public class ProxyAllocationTest extends TestCase {
@@ -187,7 +188,14 @@ public class ProxyAllocationTest extends TestCase {
       ByteArrayOutputStream sent = new ByteArrayOutputStream();
       ProxyService proxy = new ProxyService() {
         @Override boolean sendStreamHeaders(ChannelContext downstream, HttpResponse response) { return true; }
+        @Override boolean sendStreamFrame(ChannelContext downstream, SseFrameReader.Chunk chunk) {
+          assertFalse(translated);
+          sent.write(chunk.wire(), chunk.offset(), chunk.length());
+          assertEquals(sent.toString(StandardCharsets.UTF_8).contains("中🙂"), record.firstByteMs > 0);
+          return true;
+        }
         @Override boolean sendStreamChunk(ChannelContext downstream, byte[] chunk) {
+          assertTrue(translated);
           sent.writeBytes(chunk);
           assertEquals(sent.toString(StandardCharsets.UTF_8).contains("中🙂"), record.firstByteMs > 0);
           return true;
@@ -268,7 +276,14 @@ public class ProxyAllocationTest extends TestCase {
     record.status = 200;
     ProxyService proxy = new ProxyService() {
       @Override boolean sendStreamHeaders(ChannelContext downstream, HttpResponse response) { return true; }
-      @Override boolean sendStreamChunk(ChannelContext downstream, byte[] chunk) { return !cancel; }
+      @Override boolean sendStreamChunk(ChannelContext downstream, byte[] chunk) { assertTrue(rewrite); return !cancel; }
+      @Override boolean sendStreamFrame(ChannelContext downstream, SseFrameReader.Chunk chunk) {
+        assertFalse(rewrite);
+        String frame = new String(chunk.wire(), chunk.offset(), chunk.length(), StandardCharsets.UTF_8);
+        assertTrue(wire.contains(frame));
+        assertEquals(Integer.toHexString(chunk.length()) + "\r\n" + frame + "\r\n", new String(chunk.wire(), StandardCharsets.UTF_8));
+        return !cancel;
+      }
       @Override void endStream(ChannelContext downstream) { }
       @Override void closeStream(ChannelContext downstream) { }
       @Override void finish(RequestRecord saved, Provider provider, ProxySettings settings) { }

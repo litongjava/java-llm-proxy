@@ -78,16 +78,20 @@ public class ProtocolFormatService {
   }
 
   Kv usageFrame(RequestRecord record, byte[] frame) {
-    Kv event = SseFrameReader.data(frame, (bytes, offset, length) -> {
+    return usageFrame(record, frame, 0, frame.length);
+  }
+
+  Kv usageFrame(RequestRecord record, byte[] frame, int from, int size) {
+    Kv event = SseFrameReader.data(frame, from, size, (bytes, offset, length) -> {
       if (length == 0 || Arrays.equals(bytes, offset, offset + length, DONE, 0, DONE.length)) return null;
       try { return asObject(JSON.parse(bytes, offset, length, java.nio.charset.StandardCharsets.UTF_8, JSONFactory.createReadContext())); }
       catch (RuntimeException ignored) { return Kv.create(); }
     });
     if (event == null) {
       // A few providers return a bare JSON object with an SSE content type.
-      int start = 0;
-      while (start < frame.length && Character.isWhitespace(frame[start])) start++;
-      if (start < frame.length && frame[start] == '{') usage(record, new String(frame, java.nio.charset.StandardCharsets.UTF_8));
+      int start = from;
+      while (start < from + size && Character.isWhitespace(frame[start])) start++;
+      if (start < from + size && frame[start] == '{') usage(record, new String(frame, from, size, java.nio.charset.StandardCharsets.UTF_8));
       return null;
     }
     usageEvent(record, event);

@@ -594,8 +594,26 @@ public class ProxyService {
       var frames = new SseFrameReader(input, EnvUtils.getInt("proxy.stream.max-event-bytes", 16777216));
       ProtocolFormatService format = Aop.get(ProtocolFormatService.class);
       ReasoningIssuerService issuers = Aop.get(ReasoningIssuerService.class);
-      byte[] frame;
-      while ((frame = frames.nextFrame()) != null) {
+      // Only direct streams without a separate capture or plugin can send the reader's HTTP chunk as-is.
+      boolean direct = events != null && !events.transformed() && !streamHooks.active() && capture == null;
+      while (true) {
+        if (direct) {
+          SseFrameReader.Chunk chunk = frames.nextChunk();
+          if (chunk == null) break;
+          Kv event = format.usageFrame(record, chunk.wire(), chunk.offset(), chunk.length());
+          if (event != null) {
+            issuers.observeFrame(events.session(), events.issuer(), chunk.length(), event);
+            if (record.firstByteMs == 0 && StreamOutputService.hasOutput(event)) {
+              record.firstByteMs = Math.max(1, System.currentTimeMillis() - record.timestamp);
+            }
+          }
+          index++;
+          forwarded += chunk.length();
+          if (!sendStreamFrame(downstream, chunk)) throw new DownstreamDisconnectedException();
+          continue;
+        }
+        byte[] frame = frames.nextFrame();
+        if (frame == null) break;
         Kv event = null;
         if (events != null) {
           if (events.transformed()) {
@@ -679,6 +697,10 @@ public class ProxyService {
 
   boolean sendStreamChunk(ChannelContext downstream, byte[] chunk) {
     return SseEmitter.pushChunk(downstream, chunk);
+  }
+
+  boolean sendStreamFrame(ChannelContext downstream, SseFrameReader.Chunk chunk) {
+    return SseEmitter.pushFrame(downstream, chunk);
   }
 
   void closeStream(ChannelContext downstream) {
