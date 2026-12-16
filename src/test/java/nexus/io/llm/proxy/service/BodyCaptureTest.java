@@ -117,6 +117,61 @@ public class BodyCaptureTest {
     assertEquals(record.upstreamRequestBody, storage.detail(record.id).upstreamRequestBody);
   }
 
+  @Test public void longMediaPreviewsRemainSqliteTextInUtf8AndExistingUtf16Databases() throws Exception {
+    String prompt = JSON.toJSONString(text);
+    String original = "{\"input\":" + prompt + ",\"file_data\":\"QUJD\"}";
+    String preview = "{\"input\":" + prompt + ",\"file_data\":\"[media omitted: file, 4 base64 chars]\"}";
+    for (String encoding : java.util.List.of("UTF-8", "UTF-16le")) {
+      var root = folder.newFolder().toPath();
+      EnvUtils.set("proxy.data-dir", root.toString());
+      try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement()) {
+        sql.execute("PRAGMA encoding='" + encoding + "'");
+        sql.execute("CREATE TABLE existing(id INTEGER)");
+        var store = new StorageService();
+        record.requestBody = record.upstreamRequestBody = original;
+        store.record(record);
+        try (var rows = sql.executeQuery("SELECT typeof(body),json_valid(body),body FROM requests")) {
+          assertTrue(rows.next());
+          assertEquals("text", rows.getString(1));
+          assertEquals(1, rows.getInt(2));
+          var expected = record.copy();
+          expected.requestBody = expected.upstreamRequestBody = preview;
+          assertEquals(JsonUtils.toJson(expected), rows.getString(3));
+        }
+        assertEquals(preview, store.detail(record.id).requestBody);
+        var sink = new StringWriter();
+        store.detail(record.id, () -> sink);
+        var detail = JSON.parseObject(sink.toString()).getJSONObject("data");
+        assertEquals(original, detail.getString("requestBody"));
+        assertEquals(original, detail.getString("upstreamRequestBody"));
+      }
+    }
+  }
+
+  @Test public void inlineLimitAppliesToPreviewNotOriginalAndPreservesAllFourBodies() throws Exception {
+    String prefix = "{\"input\":\"", suffix = "\",\"file_data\":\"[media omitted: file, 4 base64 chars]\"}";
+    String input = prefix + "中".repeat(BodyCapture.INLINE - prefix.length() - suffix.length());
+    record.requestBody = input + "\",\"file_data\":\"QUJD\"}";
+    record.upstreamRequestBody = input + "!\",\"file_data\":\"QUJD\"}";
+    record.responseBody = "client";
+    record.upstreamResponseBody = "upstream";
+    storage.record(record);
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));
+        var sql = db.createStatement(); var row = sql.executeQuery("SELECT body FROM requests")) {
+      assertTrue(row.next());
+      var stored = JSON.parseObject(row.getString(1));
+      assertEquals(input + suffix, stored.getString("requestBody"));
+      assertNull(stored.getString("upstreamRequestBody"));
+    }
+    var sink = new StringWriter();
+    storage.detail(record.id, () -> sink);
+    var detail = JSON.parseObject(sink.toString()).getJSONObject("data");
+    assertEquals(record.requestBody, detail.getString("requestBody"));
+    assertEquals(record.upstreamRequestBody, detail.getString("upstreamRequestBody"));
+    assertEquals(record.responseBody, detail.getString("responseBody"));
+    assertEquals(record.upstreamResponseBody, detail.getString("upstreamResponseBody"));
+  }
+
   @Test public void missingFirstChunkCannotSilentlyHideAStoredBody() throws Exception {
     byte[] random = new byte[150000];
     new java.util.Random(42).nextBytes(random);

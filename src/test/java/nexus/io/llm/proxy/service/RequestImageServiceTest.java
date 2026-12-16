@@ -67,6 +67,41 @@ public class RequestImageServiceTest {
     assertEquals(stored, service.externalize(stored));
   }
 
+  @Test public void longEscapedTextAndMediaPreserveCanonicalPreview() throws Exception {
+    RequestImageService service = new RequestImageService(temporary.getRoot().toPath());
+    String text = "中文🙂\"\\\n\r\t\b\f\u0001 {\"file_data\":\"QUJD\"}".repeat(4000);
+    for (char c = 0; c < 32; c++) text += c;
+    String input = JSON.toJSONString(text), output = JSON.toJSONString("end\\".repeat(20000));
+    String audio = "data:audio/wav;base64," + "QUJD".repeat(20000);
+    String original = "{ \"input\" : " + input + ",\"items\":[{\"url\":\"" + audio
+        + "\"},{\"text\":" + output + "}],\"file_data\":\"QUJD\",\"tail\":1}";
+    var expected = JSON.parseObject(original);
+    expected.getJSONArray("items").getJSONObject(0).put("url", "[media omitted: audio/wav, 80000 base64 chars]");
+    expected.put("file_data", "[media omitted: file, 4 base64 chars]");
+    String preview = service.externalize(original);
+    assertEquals(JSON.toJSONString(expected), preview);
+    assertEquals(preview, service.externalize(preview));
+    assertEquals(text, JSON.parseObject(preview).getString("input"));
+  }
+
+  @Test public void longTextKeepsParserSemanticsForDuplicateKeysEscapesAndDataUrls() {
+    RequestImageService service = new RequestImageService(temporary.getRoot().toPath());
+    String text = "abc".repeat(25000);
+    String suffix = ",\"file_data\":\"QUJD\"}";
+    for (String field : List.of("\"text\":\"" + text + "\",\"text\":\"later\"",
+        "\"content\":\"" + text + "\\u4e2d\\/\\u000A\"", "\"input\":\"" + text + "\\\\\"",
+        "\"prompt\":\"" + text + "\",\"copy\":{\"$ref\":\"$.prompt\"}")) {
+      String original = "{" + field + suffix;
+      var expected = JSON.parseObject(original);
+      expected.put("file_data", "[media omitted: file, 4 base64 chars]");
+      assertEquals(JSON.toJSONString(expected), service.externalize(original));
+    }
+    String url = "{\"text\":\"data:audio/wav;base64," + text + "\"}";
+    assertEquals("{\"text\":\"[media omitted: audio/wav, 75000 base64 chars]\"}", service.externalize(url));
+    String invalid = "{\"input\":\"" + text + "\\uZZZZ\"" + suffix;
+    assertEquals("[media omitted: unparseable capture]", service.externalize(invalid));
+  }
+
   @Test public void handlesRawMediaAfterSmallFieldsAndPreservesUnrelatedData() throws Exception {
     RequestImageService service = new RequestImageService(temporary.getRoot().toPath());
     String data = "QUJD".repeat(16384);

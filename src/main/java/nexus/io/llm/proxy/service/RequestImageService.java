@@ -70,68 +70,148 @@ public class RequestImageService {
     int length() { return end - start; }
   }
 
-  private static final int LARGE_MEDIA = 65536;
-  private static final Pattern MEDIA_VALUE = Pattern.compile(
+  private static final int LARGE_VALUE = 65536;
+  private static final Pattern PREVIEW_VALUE = Pattern.compile(
       "\"(?:(?:image_|audio_|video_)?url|file_data)\"\\s*+:\\s*+\"(data:[a-zA-Z0-9.+/-]{1,80};base64,)"
-          + "|\"(?:file_data|data)\"\\s*+:\\s*+\"");
+          + "|\"(?:file_data|data)\"\\s*+:\\s*+\""
+          + "|\"(input|text|content|output|instructions|prompt)\"\\s*+:\\s*+\"");
 
-  // Parse the surrounding JSON before doing any file I/O. Keep large, unescaped payloads
-  // as ranges of the original capture instead of materializing them again in the JSON tree.
-  private static String compact(String body, Map<String, Payload> payloads) {
-    var matcher = MEDIA_VALUE.matcher(body);
+  // Only reuse a string literal if Fastjson2 would emit exactly these escapes. Let the
+  // parser handle noncanonical escapes (including escaped data URL prefixes) and errors.
+  private static int textEnd(String body, int start) {
+    for (int i = start; i < body.length(); i++) {
+      char c = body.charAt(i);
+      if (c == '"') return i;
+      if (c < ' ') return -1;
+      if (c != '\\') continue;
+      if (++i >= body.length()) return -1;
+      char escape = body.charAt(i);
+      if ("\"\\bfnrt".indexOf(escape) >= 0) continue;
+      if (escape != 'u' || body.length() - i < 5 || !body.startsWith("00", i + 1)) return -1;
+      char high = body.charAt(i + 3), low = body.charAt(i + 4);
+      // Other control characters use the short escapes above, e.g. \n, not a Unicode escape.
+      if ((high == '0' && "01234567bef".indexOf(low) >= 0) || (high == '1' && "0123456789abcdef".indexOf(low) >= 0)) {
+        i += 4;
+        continue;
+      }
+      return -1;
+    }
+    return -1;
+  }
+
+  // Parse the surrounding JSON before doing any file I/O. Keep large values as ranges
+  // of the original capture instead of materializing them again in the JSON tree.
+  private static String compact(String body, Preview preview) {
+    if (body.contains("\"$ref\"")) return body;
+    var matcher = PREVIEW_VALUE.matcher(body);
     int removed = 0;
-    // Only inspect the field name for a long run between quotes. Let Fastjson2 handle escapes.
+    // A long prompt can contain escaped quotes before the end of the value.
     for (int quote = body.indexOf('"'), end; quote >= 0; quote = end) {
       end = body.indexOf('"', quote + 1);
       if (end < 0) break;
-      if (end - quote <= LARGE_MEDIA) continue;
+      if (end - quote <= LARGE_VALUE && body.charAt(end - 1) != '\\') continue;
+      if (quote > 0 && body.charAt(quote - 1) == '\\') continue;
       int keyEnd = body.lastIndexOf('"', quote - 1);
       int key = body.lastIndexOf('"', keyEnd - 1);
       if (key < 0 || !matcher.region(key, end).lookingAt()) continue;
       int start = matcher.end();
-      if (end - start < LARGE_MEDIA || body.indexOf('\\', start, end) >= 0) continue;
       String header = matcher.group(1);
+      boolean text = matcher.start(2) >= 0;
       if (header == null && (body.startsWith("data:", start) || body.startsWith(OMITTED, start))) continue;
-      String token = (header == null ? "" : header) + UUID.randomUUID();
-      payloads.put(token, new Payload(body, quote + 1, end));
+      if (text) {
+        int close = textEnd(body, start);
+        if (close < 0) continue;
+        end = close;
+      } else if (body.indexOf('\\', start, end) >= 0) continue;
+      if (end - start < LARGE_VALUE) continue;
+      Payload range = new Payload(body, quote + 1, end);
+      String token = text ? preview.literal(range) : (header == null ? "" : header) + UUID.randomUUID();
+      preview.payloads.put(token, range);
       removed += end - quote - 1 - token.length();
     }
-    // Don't copy a large text prompt just to skip a small attachment.
+    // Avoid copying most of the request to skip only a small fraction of it.
     if (removed < body.length() / 2) {
-      payloads.clear();
+      preview.payloads.clear();
+      preview.literals.clear();
       return body;
     }
     StringBuilder out = new StringBuilder(body.length() - removed);
     int from = 0;
-    for (var entry : payloads.entrySet()) {
+    for (var entry : preview.payloads.entrySet()) {
       Payload payload = entry.getValue();
       out.append(body, from, payload.start).append(entry.getKey());
       from = payload.end;
     }
+    if (!preview.literals.isEmpty()) preview.payloads.keySet().removeIf(key -> key.startsWith(preview.prefix));
     return out.append(body, from, body.length()).toString();
   }
 
   private static final class Preview {
     final Map<String, Payload> payloads = new LinkedHashMap<>();
+    final List<Payload> literals = new ArrayList<>();
+    String prefix;
+    int literalCharsSaved;
     boolean changed;
+
+    String literal(Payload range) {
+      if (literals.isEmpty()) prefix = UUID.randomUUID() + ":";
+      String token = prefix + literals.size();
+      literals.add(range);
+      literalCharsSaved += range.length() - token.length();
+      return token;
+    }
 
     Payload take(String text) {
       Payload payload = payloads.isEmpty() ? null : payloads.remove(text);
       return payload == null ? new Payload(text, 0, text.length()) : payload;
     }
+
+    String restore(String json, String body, int limit) {
+      if (literals.isEmpty()) return json;
+      // RequestBodies stores only the original chunks if the preview would not fit.
+      boolean inline = (long) json.length() + literalCharsSaved <= limit;
+      List<String> parts = new ArrayList<>();
+      int from = 0;
+      for (int i = 0; i < literals.size(); i++) {
+        int pos = json.indexOf(prefix, from);
+        String token = prefix + i;
+        if (pos < 1 || json.charAt(pos - 1) != '"' || !json.startsWith(token + '"', pos)) return null;
+        if (inline) {
+          Payload range = literals.get(i);
+          parts.add(json.substring(from, pos));
+          parts.add(body.substring(range.start, range.end));
+        }
+        from = pos + token.length();
+      }
+      if (json.indexOf(prefix, from) >= 0) return null;
+      if (!inline) return body;
+      parts.add(json.substring(from));
+      return String.join("", parts);
+    }
   }
 
   public String externalize(String body) {
-    if (!mayContainMedia(body)) return body;
+    return mayContainMedia(body) ? mediaPreview(body, Integer.MAX_VALUE) : body;
+  }
+
+  // When the preview cannot fit inline, the original is already large enough to require chunks.
+  String inlinePreview(String body) {
+    return mayContainMedia(body) ? mediaPreview(body, BodyCapture.INLINE) : body;
+  }
+
+  private String mediaPreview(String body, int inlineLimit) {
     try {
       Preview preview = new Preview();
-      String input = body.length() >= LARGE_MEDIA ? compact(body, preview.payloads) : body;
+      String input = body.length() >= LARGE_VALUE ? compact(body, preview) : body;
       Object result = visit(JSON.parse(input), preview);
-      // A duplicate key or unrelated "data" field can leave a token unused. Never publish it.
-      if (!preview.payloads.isEmpty()) {
-        preview = new Preview();
-        result = visit(JSON.parse(body), preview);
+      if (preview.payloads.isEmpty()) {
+        if (!preview.changed) return body;
+        String json = preview.restore(JSON.toJSONString(result), body, inlineLimit);
+        if (json != null) return json;
       }
+      // Duplicate keys, references or unrelated "data" fields can leave ambiguous slots.
+      preview = new Preview();
+      result = visit(JSON.parse(body), preview);
       return preview.changed ? JSON.toJSONString(result) : body;
     } catch (RuntimeException error) {
       log.warn("Cannot parse captured request ({})", error.getClass().getSimpleName());

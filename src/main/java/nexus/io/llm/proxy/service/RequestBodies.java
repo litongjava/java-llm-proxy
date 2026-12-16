@@ -124,12 +124,22 @@ final class RequestBodies {
     stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, responseLimit);
     source.captures().forEach(this::add);
     source.packedRequests().forEach(this::add);
-    String preview = images.externalize(source.requestBody);
+    String preview = images.inlinePreview(source.requestBody);
     boolean sameRequest = Objects.equals(source.requestBody, source.upstreamRequestBody);
     int threshold = streams.isEmpty() ? CHUNK_MIN_CHARS : REQUEST_MIN_CHARS;
     stored.requestBody = include("requestBody", source.requestBody, preview, threshold);
     stored.upstreamRequestBody = include("upstreamRequestBody", source.upstreamRequestBody,
-        sameRequest ? preview : images.externalize(source.upstreamRequestBody), threshold);
+        sameRequest ? preview : images.inlinePreview(source.upstreamRequestBody), threshold);
+  }
+
+  static boolean largePreview(String text) { return text != null && text.length() >= CHUNK_MIN_CHARS; }
+
+  // Avoid joining a large JSON string and then encoding that string again in the JDBC driver.
+  static byte[] utf8Json(RequestRecord stored) {
+    var bytes = new FastByteArrayOutputStream(65536);
+    try { JsonUtils.writeJson(stored, bytes); }
+    catch (IOException e) { throw new UncheckedIOException(e); }
+    return bytes.toByteArray();
   }
 
   private String include(String field, String text, String preview, int threshold) {

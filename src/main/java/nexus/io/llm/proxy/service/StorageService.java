@@ -33,6 +33,7 @@ public class StorageService {
   private final String url;
   private final Properties connectionOptions = new Properties();
   private final RequestImageService requestImages;
+  private final boolean utf8Database;
 
   public StorageService() {
     try {
@@ -44,6 +45,9 @@ public class StorageService {
       connectionOptions.setProperty("busy_timeout", "10000");
       try (Connection connection = connection(); Statement statement = connection.createStatement()) {
         statement.execute("PRAGMA journal_mode=WAL");
+        try (ResultSet encoding = statement.executeQuery("PRAGMA encoding")) {
+          utf8Database = encoding.next() && "UTF-8".equalsIgnoreCase(encoding.getString(1));
+        }
         statement.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
         statement.execute("""
             CREATE TABLE IF NOT EXISTS requests (
@@ -215,11 +219,23 @@ public class StorageService {
     }
   }
 
+  private static final String INSERT_RECORD = """
+      INSERT INTO requests(id,timestamp,model,provider,api_key,source,status,duration,
+        input_tokens,output_tokens,cached_tokens,reasoning_tokens,cache_creation_tokens,cost,summary,body,
+        originator,session_id,thread_id)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,%s,?,?,?)
+      """;
+  private static final String INSERT_TEXT = INSERT_RECORD.formatted("?");
+  private static final String INSERT_UTF8 = INSERT_RECORD.formatted("CAST(? AS TEXT)");
+
   private void saveRecord(RequestRecord record, Integer retentionDays, LogService errors) {
     HeaderService.captureClientContext(record);
     RequestRecord stored = record.copy();
     RequestBodies bodies = new RequestBodies(record, stored, requestImages);
-    String body = JsonUtils.toJson(stored);
+    // SQLite interprets a BLOB cast to TEXT using the database's encoding.
+    boolean utf8 = utf8Database && (RequestBodies.largePreview(stored.requestBody)
+        || RequestBodies.largePreview(stored.upstreamRequestBody));
+    Object body = utf8 ? RequestBodies.utf8Json(stored) : JsonUtils.toJson(stored);
     RequestRecord summary = record.copy();
     summary.requestBody = null;
     summary.upstreamRequestBody = null;
@@ -229,12 +245,8 @@ public class StorageService {
     summary.requestHeaders = null;
     summary.upstreamRequestHeaders = null;
     summary.responseHeaders = null;
-    try (Connection connection = connection(); PreparedStatement statement = connection.prepareStatement("""
-        INSERT INTO requests(id,timestamp,model,provider,api_key,source,status,duration,
-          input_tokens,output_tokens,cached_tokens,reasoning_tokens,cache_creation_tokens,cost,summary,body,
-          originator,session_id,thread_id)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """)) {
+    try (Connection connection = connection();
+        PreparedStatement statement = connection.prepareStatement(utf8 ? INSERT_UTF8 : INSERT_TEXT)) {
       Object[] values = { record.id, record.timestamp, record.model, record.provider, record.apiKeyName, record.source,
           record.status, record.durationMs, record.inputTokens, record.outputTokens, record.cachedTokens,
           record.reasoningTokens, record.cacheCreationTokens, record.cost, JsonUtils.toJson(summary), body,
