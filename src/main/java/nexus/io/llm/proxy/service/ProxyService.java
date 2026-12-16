@@ -23,6 +23,7 @@ import nexus.io.tio.http.common.HttpRequest;
 import nexus.io.tio.http.common.HttpResponse;
 import nexus.io.tio.http.common.sse.SseFrameReader;
 import nexus.io.tio.http.server.util.SseEmitter;
+import nexus.io.tio.utils.encoder.Utf8Utils;
 import nexus.io.tio.utils.environment.EnvUtils;
 import nexus.io.tio.utils.json.JsonUtils;
 import nexus.io.tio.utils.snowflake.SnowflakeIdUtils;
@@ -34,14 +35,39 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import okio.Buffer;
+import okio.BufferedSink;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class ProxyService {
   private static final Logger LOG = LoggerFactory.getLogger(ProxyService.class);
+  private static final MediaType JSON_UTF8 = MediaType.get("application/json; charset=utf-8");
   private final OkHttpClient client = new OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS)
       .readTimeout(0, TimeUnit.SECONDS).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
       .build();
+
+  static RequestBody jsonBody(String text) {
+    return new RequestBody() {
+      private long length = -1;
+
+      @Override public MediaType contentType() { return JSON_UTF8; }
+
+      @Override public long contentLength() {
+        if (length < 0) length = Utf8Utils.length(text);
+        return length;
+      }
+
+      @Override public void writeTo(BufferedSink sink) throws IOException {
+        // Okio buffers each writeUtf8 argument before emitting complete segments.
+        for (int start = 0; start < text.length();) {
+          int end = start + Math.min(8192, text.length() - start);
+          if (end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) end--;
+          sink.writeUtf8(text, start, end);
+          start = end;
+        }
+      }
+    };
+  }
 
   public HttpResponse forward(HttpRequest request, String protocol, String endpoint) throws Exception {
     CredentialRetryState retry = new CredentialRetryState();
@@ -98,7 +124,7 @@ public class ProxyService {
     record.requestHeaders = HeaderService.redact(request.getHeaders());
     record.stream = Boolean.TRUE.equals(payload.getBoolean("stream")) || endpoint.contains("streamGenerateContent");
     Request.Builder ingress = new Request.Builder().url("http://localhost" + request.getRequestURI())
-        .post(RequestBody.create(body, MediaType.get("application/json")));
+        .post(jsonBody(body));
     request.getHeaders().forEach(ingress::header);
     PluginHookService.Prepared before = hooks.before(ingress.build(), body, record);
     if (before.terminated() != null) {
@@ -182,7 +208,7 @@ public class ProxyService {
     }
     url = oauthTransport.url(provider, url, endpoint, record.stream);
     Request.Builder builder = new Request.Builder().url(url)
-        .post(RequestBody.create(upstreamBody, MediaType.get("application/json")));
+        .post(jsonBody(upstreamBody));
     headers(request, before.request().headers(), builder, provider);
     oauthTransport.httpHeaders(provider, builder);
     PluginHookService.Prepared prepared = hooks.request(builder.build(), upstreamBody, record, provider);
@@ -196,16 +222,14 @@ public class ProxyService {
     } else {
       executedPayload = upstreamBody;
     }
-    if (prepared.bodyChanged() && !"gemini".equals(upstreamProtocol) && !executedPayload.isBlank()) {
-      record.model = ProxyJson.text(ProxyJson.parse(executedPayload), "model", selection.model());
-    } else if (!"gemini".equals(upstreamProtocol)) {
-      record.model = ProxyJson.text(outboundPayload, "model", selection.model());
+    Kv executed = prepared.bodyChanged() ? ProxyJson.parse(executedPayload) : outboundPayload;
+    if (!"gemini".equals(upstreamProtocol)) {
+      record.model = ProxyJson.text(executedPayload.isBlank() ? outboundPayload : executed, "model", selection.model());
     }
     if (settings.captureBodies) {
       record.upstreamRequestBody = executedPayload;
     }
-    record.reasoningEffort = ReasoningEffortService
-        .forRecord(prepared.bodyChanged() ? ProxyJson.parse(executedPayload) : outboundPayload, record.reasoningEffort);
+    record.reasoningEffort = ReasoningEffortService.forRecord(executed, record.reasoningEffort);
     Request upstreamRequest = "devin".equals(provider.upstreamType)
         ? Aop.get(DevinTransportService.class).prepare(prepared.request(), provider, executedPayload)
         : prepared.request();

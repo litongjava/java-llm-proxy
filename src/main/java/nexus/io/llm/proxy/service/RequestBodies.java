@@ -193,11 +193,13 @@ final class RequestBodies {
   boolean empty() { return streams.isEmpty(); }
 
   void save(Connection db, String id) throws Exception {
-    try (PreparedStatement insert = db.prepareStatement("INSERT INTO request_body_chunks(request_id,fields,seq,data) VALUES(?,?,?,?)")) {
+    // SQLite slices a large partial block locally. Full blocks and exact arrays bypass substr.
+    try (PreparedStatement insert = db.prepareStatement("INSERT INTO request_body_chunks(request_id,fields,seq,data) "
+        + "VALUES(?1,?2,?3,CASE WHEN length(?4)=?5 THEN ?4 ELSE substr(?4,1,?5) END)")) {
       insert.setString(1, id);
       for (var entry : streams.entrySet()) {
         insert.setString(2, entry.getValue());
-        OutputStream chunks = JdbcZlibChunks.inserts(insert, 3, 4);
+        OutputStream chunks = JdbcZlibChunks.inserts(insert, 3, 4, 5);
         if (entry.getKey() instanceof byte[][] packed) {
           for (byte[] chunk : packed) chunks.write(chunk);
           continue;

@@ -19,6 +19,24 @@ import nexus.io.tio.http.common.sse.SseFrameReader;
 import java.io.ByteArrayOutputStream;
 
 public class ProxyAllocationTest extends TestCase {
+  public void testJsonBodyHasExactLengthAndReplaysAcrossUtf8Boundaries() throws Exception {
+    for (String text : List.of("", "{}", "a".repeat(8191) + "🙂中é".repeat(9000),
+        "b".repeat(8191) + "\ud800!\udc00")) {
+      RequestBody original = RequestBody.create(text, MediaType.get("application/json"));
+      RequestBody body = ProxyService.jsonBody(text);
+      assertEquals(original.contentType(), body.contentType());
+      assertFalse(body.isOneShot());
+      for (int i = 0; i < 2; i++) {
+        assertEquals(original.contentLength(), body.contentLength());
+        okio.Buffer expected = new okio.Buffer();
+        okio.Buffer actual = new okio.Buffer();
+        original.writeTo(expected);
+        body.writeTo(actual);
+        assertEquals(expected, actual);
+      }
+    }
+  }
+
   public void testLargeSseCaptureKeepsOwnedFramesAndCopiesReusableBuffers() throws Exception {
     byte[] frame = ("data: " + "中文🙂".repeat(9000) + "\n\n").getBytes(StandardCharsets.UTF_8);
     byte[] reusable = frame.clone();
