@@ -48,6 +48,60 @@ public class RequestImageServiceTest {
     assertTrue(captured.contains("audio/wav, 4 base64 chars"));
   }
 
+  @Test public void largeDataUrlsKeepTheirOwnRangesAndSurroundingJson() throws Exception {
+    RequestImageService service = new RequestImageService(temporary.getRoot().toPath());
+    String a = "QUJD".repeat(32768), b = "ZGVm".repeat(16384) + "Zw==";
+    String quoted = "嵌套 🙂 {\"url\":\"data:image/png;base64," + a + "\"}";
+    String body = "{\"text\":" + JSON.toJSONString(quoted) + ",\"input\":[{\"image_url\" : \"data:image/png;base64," + a
+        + "\"},{\"url\":\"data:image/png;base64," + b + "\"},{\"file_data\":\"data:application/pdf;base64," + b
+        + "\"},{\"audio_url\":\"data:audio/wav;base64," + a + "\"}],\"tail\":\"保留\"}";
+    String stored = service.externalize(body);
+    var json = JSON.parseObject(stored);
+    var input = json.getJSONArray("input");
+    assertEquals(quoted, json.getString("text"));
+    assertArrayEquals(Base64.getDecoder().decode(a), service.read(input.getJSONObject(0).getString("image_url")));
+    assertArrayEquals(Base64.getDecoder().decode(b), service.read(input.getJSONObject(1).getString("url")));
+    assertEquals("[media omitted: application/pdf, 65540 base64 chars]", input.getJSONObject(2).getString("file_data"));
+    assertEquals("[media omitted: audio/wav, 131072 base64 chars]", input.getJSONObject(3).getString("audio_url"));
+    assertEquals("保留", json.getString("tail"));
+    assertEquals(stored, service.externalize(stored));
+  }
+
+  @Test public void handlesRawMediaAfterSmallFieldsAndPreservesUnrelatedData() throws Exception {
+    RequestImageService service = new RequestImageService(temporary.getRoot().toPath());
+    String data = "QUJD".repeat(16384);
+    String body = "{\"file_data\":\"QUJD\",\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"" + data
+        + "\"},\"input_audio\":{\"data\":\"" + data + "\",\"format\":\"mp3\"},\"file\":{\"file_data\":\"" + data + "\"}}";
+    var json = JSON.parseObject(service.externalize(body));
+    assertEquals("[media omitted: file, 4 base64 chars]", json.getString("file_data"));
+    assertArrayEquals(Base64.getDecoder().decode(data), service.read(json.getJSONObject("fileData").getString("fileUri")));
+    assertEquals("[media omitted: audio/mpeg, 65536 base64 chars]", json.getJSONObject("input_audio").getString("data"));
+    assertEquals("[media omitted: file, 65536 base64 chars]", json.getJSONObject("file").getString("file_data"));
+    String mixed = "{\"metadata\":{\"data\":\"" + data + "\"},\"file_data\":\"" + data + "\"}";
+    var result = JSON.parseObject(service.externalize(mixed));
+    assertEquals(data, result.getJSONObject("metadata").getString("data"));
+    assertEquals("[media omitted: file, 65536 base64 chars]", result.getString("file_data"));
+  }
+
+  @Test public void largeUrlsDoNotBypassJsonValidationOrLoseFailedImages() throws Exception {
+    Path root = temporary.getRoot().toPath();
+    RequestImageService service = new RequestImageService(root);
+    String data = "QUJD".repeat(20000), image = "data:image/png;base64," + data;
+    String first = "{\"url\":\"" + image + "\"";
+    assertEquals("[media omitted: unparseable capture]", service.externalize(first + ",\"broken\":"));
+    String duplicate = first + ",\"url\":\"keep\",\"file_data\":\"YQ==\"}";
+    assertEquals("keep", JSON.parseObject(service.externalize(duplicate)).getString("url"));
+    assertFalse(Files.exists(root.resolve("request-images")));
+    Files.writeString(root.resolve("request-images"), "not a directory");
+    String mixed = first + ",\"image_url\":\"" + image + "Q\",\"url2\":\"data:audio/wav;base64,YQ==\","
+        + "\"audio_url\":\"data:audio/wav;base64," + data + "\\n\"}";
+    var stored = JSON.parseObject(service.externalize(mixed));
+    assertEquals(image, stored.getString("url"));
+    assertEquals(image + "Q", stored.getString("image_url"));
+    assertEquals("[media omitted: audio/wav, 4 base64 chars]", stored.getString("url2"));
+    assertEquals("[media omitted: audio/wav, 80001 base64 chars]", stored.getString("audio_url"));
+  }
+
   @Test public void storesCommonProtocolsOnceAndFormatsRelativeImages() throws Exception {
     Path root = temporary.getRoot().toPath();
     RequestImageService service = new RequestImageService(root);
