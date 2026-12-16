@@ -6,6 +6,8 @@ Java 21、tio-boot 和 UniChatClient 实现的模型代理，桌面端名称为 
 
 需要 Java 21、Maven、Node.js、Rust，以及当前操作系统的 Tauri 构建环境。Windows 还需要 WebView2 和 MSVC。
 
+代理使用 [java-db](https://github.com/io-nexus/java-db) 1.6.3 的 `JdbcZlibChunks` 读写压缩分块，底层仍是 SQLite JDBC。若 Maven 仓库还没有该版本，先在 java-db 源码根目录用 JDK 8 执行 `mvn install -Dgpg.skip -Dtest=JdbcZlibChunksTest`，再切回 JDK 21 构建代理。运行已打包的 JAR 无需另装数据库服务。
+
 按照 `build.txt` 构建 Java，再启动桌面端：
 
 ```powershell
@@ -106,7 +108,7 @@ java -jar target/java-llm-proxy-1.0.0.jar --server.resources.static-locations=fi
 
 Codex 的 Responses、原生压缩、图片接口和模型来源字段见 [Codex 原生接口](docs/codex-native-endpoints.md)。
 
-在原 Usage 页面点击请求即可打开 Request Detail，查看两端的传输方式、已关联的 HTTP 回退原因、客户端请求头/正文、上游请求头/正文、上游响应头/正文以及最终响应头/正文。格式化按钮识别协议并提取提示词与响应，各部分均可复制。认证头在持久化前脱敏；正文受捕获开关及大小上限控制。
+在原 Usage 页面点击请求即可打开 Request Detail，查看两端的传输方式、已关联的 HTTP 回退原因、客户端请求头/正文、上游请求头/正文、上游响应头/正文以及最终响应头/正文。格式化按钮识别协议并提取提示词与响应，各部分均可复制。认证头在持久化前脱敏。启用采集时，大正文可能保存在 `request_body_chunks`，详情接口按序还原；不能只从 `requests.body` 判断正文是否完整。备份时保留整库。
 
 ## 配置
 
@@ -137,7 +139,7 @@ Java 配置通过 `EnvUtils` 读取，可通过环境变量或启动参数设置
 | `proxy.config` | 桌面 YAML 文件 |
 | `proxy.data-dir` | SQLite 数据目录 |
 | `proxy.auth-dir` | 凭证目录；未设置时读取 YAML 的 `oauth.auth-dir` |
-| `proxy.capture.max-bytes` | 单段正文捕获上限，默认 4 MiB |
+| `proxy.capture.max-bytes` | 流式正文的内存缓冲阈值，默认且最高 768 KiB，超过后转存临时文件，不截断正文 |
 | `proxy.outbound-proxy` | 出站代理；请求/凭证配置可覆盖 |
 | `proxy.plugins.registry-url` | 默认插件商店地址 |
 

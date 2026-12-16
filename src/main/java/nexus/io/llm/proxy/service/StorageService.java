@@ -9,9 +9,11 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.TreeMap;
 import java.math.BigInteger;
 import java.time.Instant;
@@ -29,6 +31,7 @@ import nexus.io.tio.utils.json.JsonUtils;
 
 public class StorageService {
   private final String url;
+  private final Properties connectionOptions = new Properties();
   private final RequestImageService requestImages;
 
   public StorageService() {
@@ -38,6 +41,7 @@ public class StorageService {
       Files.createDirectories(directory);
       Class.forName("org.sqlite.JDBC");
       url = "jdbc:sqlite:" + directory.resolve("proxy.db");
+      connectionOptions.setProperty("busy_timeout", "10000");
       try (Connection connection = connection(); Statement statement = connection.createStatement()) {
         statement.execute("PRAGMA journal_mode=WAL");
         statement.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
@@ -49,20 +53,17 @@ public class StorageService {
               cache_creation_tokens INTEGER, cost REAL, summary TEXT NOT NULL, body TEXT NOT NULL
             )
             """);
+        var existing = new HashSet<String>();
+        try (ResultSet columns = statement.executeQuery("PRAGMA table_info(requests)")) {
+          while (columns.next()) existing.add(columns.getString("name"));
+        }
         for (String column : List.of("originator", "session_id", "thread_id")) {
-          boolean exists = false;
-          try (ResultSet columns = statement.executeQuery("PRAGMA table_info(requests)")) {
-            while (columns.next()) {
-              if (column.equals(columns.getString("name")))
-                exists = true;
-            }
-          }
-          if (!exists)
+          if (!existing.contains(column))
             statement.execute("ALTER TABLE requests ADD COLUMN " + column + " TEXT");
           statement.execute(
               "CREATE INDEX IF NOT EXISTS requests_" + column + " ON requests(" + column + ", timestamp DESC)");
         }
-        if (!columnExists(statement, "requests", "cache_creation_tokens")) {
+        if (!existing.contains("cache_creation_tokens")) {
           statement.execute("ALTER TABLE requests ADD COLUMN cache_creation_tokens INTEGER");
         }
         statement.execute("CREATE INDEX IF NOT EXISTS requests_time ON requests(timestamp DESC)");
@@ -105,11 +106,7 @@ public class StorageService {
   }
 
   private Connection connection() throws Exception {
-    Connection connection = DriverManager.getConnection(url);
-    try (Statement statement = connection.createStatement()) {
-      statement.execute("PRAGMA busy_timeout=10000");
-    }
-    return connection;
+    return DriverManager.getConnection(url, connectionOptions);
   }
 
   public void saveTask(UpstreamTask task) throws Exception {
@@ -847,17 +844,6 @@ public class StorageService {
     long start = query.start != null ? query.start : first == null ? 0 : first;
     long end = query.end != null ? query.end : last == null ? start : last;
     return Math.max(1.0, (end - start) / 60000.0);
-  }
-
-  private boolean columnExists(Statement statement, String table, String column) throws Exception {
-    try (ResultSet columns = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
-      while (columns.next()) {
-        if (column.equals(columns.getString("name"))) {
-          return true;
-        }
-      }
-    }
-    return false;
   }
 
   private static final class WebUsageFilter {

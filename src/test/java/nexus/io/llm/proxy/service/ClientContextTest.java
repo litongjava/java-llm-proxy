@@ -6,6 +6,34 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ClientContextTest {
+  @Test public void upgradesPartialSchemaAndKeepsInlineRows() throws Exception {
+    var directory = java.nio.file.Files.createTempDirectory("legacy-requests");
+    String previous = nexus.io.tio.utils.environment.EnvUtils.get("proxy.data-dir");
+    try {
+      nexus.io.tio.utils.environment.EnvUtils.set("proxy.data-dir", directory.toString());
+      String url = "jdbc:sqlite:" + directory.resolve("proxy.db");
+      try (var db = java.sql.DriverManager.getConnection(url); var sql = db.createStatement()) {
+        sql.execute("""
+            CREATE TABLE requests (id TEXT PRIMARY KEY, timestamp INTEGER, model TEXT, provider TEXT,
+              api_key TEXT, status INTEGER, originator TEXT, summary TEXT, body TEXT)
+            """);
+        sql.execute("INSERT INTO requests(id,timestamp,body) VALUES ('old',1,'{\"id\":\"old\",\"requestBody\":\"before\"}')");
+      }
+      assertEquals("before", new StorageService().detail("old").requestBody);
+      assertEquals("before", new StorageService().detail("old").requestBody);
+      try (var db = java.sql.DriverManager.getConnection(url); var sql = db.createStatement();
+          var rows = sql.executeQuery("SELECT originator,session_id,thread_id,cache_creation_tokens FROM requests")) {
+        assertTrue(rows.next());
+      }
+    } finally {
+      nexus.io.tio.utils.environment.EnvUtils.set("proxy.data-dir", previous);
+      try (var files = java.nio.file.Files.list(directory)) {
+        for (var file : files.toList()) java.nio.file.Files.delete(file);
+      }
+      java.nio.file.Files.delete(directory);
+    }
+  }
+
   @Test
   public void fillsOnlyMissingIdsFromDclSession() {
     RequestRecord record = new RequestRecord();

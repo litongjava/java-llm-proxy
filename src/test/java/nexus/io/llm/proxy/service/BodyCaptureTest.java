@@ -82,6 +82,54 @@ public class BodyCaptureTest {
     assertEquals(text + "2", loaded.responseBody);
   }
 
+  @Test public void rewrittenBodiesDoNotInflateInlineJsonAndRemainIndependent() throws Exception {
+    record.requestBody = "a".repeat(65536);
+    record.upstreamRequestBody = "b".repeat(65536);
+    capture("responseBody", text, 4096);
+    capture("upstreamResponseBody", text + "!", 8192);
+    storage.record(record);
+    assertNull(record.responseBody);
+    assertNull(record.upstreamResponseBody);
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));
+        var sql = db.createStatement(); var row = sql.executeQuery("SELECT length(body) FROM requests")) {
+      assertTrue(row.next());
+      assertTrue(row.getInt(1) < 4096);
+    }
+    var loaded = storage.detail(record.id);
+    assertEquals(record.requestBody, loaded.requestBody);
+    assertEquals(record.upstreamRequestBody, loaded.upstreamRequestBody);
+    assertEquals(text, loaded.responseBody);
+    assertEquals(text + "!", loaded.upstreamResponseBody);
+  }
+
+  @Test public void nonStreamingRequestsChunkAt64KWithoutAnExistingStream() throws Exception {
+    record.stream = false;
+    record.requestBody = "a".repeat(65535);
+    record.upstreamRequestBody = "b".repeat(65536);
+    storage.record(record);
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));
+        var sql = db.createStatement(); var row = sql.executeQuery("SELECT body FROM requests")) {
+      assertTrue(row.next());
+      var stored = JSON.parseObject(row.getString(1));
+      assertEquals(record.requestBody, stored.getString("requestBody"));
+      assertNull(stored.getString("upstreamRequestBody"));
+    }
+    assertEquals(record.upstreamRequestBody, storage.detail(record.id).upstreamRequestBody);
+  }
+
+  @Test public void missingFirstChunkCannotSilentlyHideAStoredBody() throws Exception {
+    byte[] random = new byte[150000];
+    new java.util.Random(42).nextBytes(random);
+    record.requestBody = record.upstreamRequestBody = java.util.Base64.getEncoder().encodeToString(random);
+    storage.record(record);
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));
+        var sql = db.createStatement()) {
+      assertEquals(1, sql.executeUpdate("DELETE FROM request_body_chunks WHERE seq=0"));
+    }
+    try { storage.detail(record.id); fail("Missing first chunk was ignored"); }
+    catch (IllegalStateException expected) { assertTrue(expected.getCause() instanceof java.io.IOException); }
+  }
+
   @Test public void lateCancellationRetainsTextForErrorLog() {
     capture("upstreamResponseBody", text, 8192);
     record.status = 499;

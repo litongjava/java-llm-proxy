@@ -7,7 +7,8 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.sql.*;
 import java.util.*;
-import java.util.zip.*;
+import java.util.zip.InflaterInputStream;
+import nexus.io.db.utils.JdbcZlibChunks;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.model.body.RespBodyVo;
 import nexus.io.tio.core.pool.ByteArrayPool;
@@ -17,7 +18,7 @@ import nexus.io.tio.utils.json.JsonUtils;
 /** Large bodies are independent zlib streams. A row's fields name all identical copies in this request. */
 final class RequestBodies {
   // When the record already needs a chunk transaction, smaller requests also benefit from compression.
-  private static final int SHARED_MIN_CHARS = 64 * 1024;
+  private static final int CHUNK_MIN_CHARS = 64 * 1024;
   private static final int REQUEST_MIN_CHARS = 32 * 1024;
   private static final ByteArrayPool CHUNKS = new ByteArrayPool(65536, 4);
   private final Map<Object, String> streams = new LinkedHashMap<>();
@@ -75,29 +76,9 @@ final class RequestBodies {
     return chunks.toArray(byte[][]::new);
   }
 
-  // Deflate directly into SQLite-sized chunks instead of copying each write to a second buffer.
-  private static final class ChunkDeflater extends DeflaterOutputStream {
-    private int used;
-
-    ChunkDeflater(OutputStream out, Deflater compressor, byte[] buffer) {
-      super(out, compressor, 1); // The JDK requires a positive size before we can supply our own buffer.
-      buf = buffer;
-    }
-
-    @Override protected void deflate() throws IOException {
-      used += def.deflate(buf, used, buf.length - used);
-      if (used == buf.length || (def.finished() && used > 0)) {
-        int length = used;
-        used = 0;
-        out.write(buf, 0, length);
-      }
-    }
-  }
-
   private static void compress(OutputStream chunks, Object value) throws IOException {
-    Deflater compressor = new Deflater(Deflater.BEST_SPEED);
     byte[] buffer = CHUNKS.acquire();
-    try (var out = new ChunkDeflater(chunks, compressor, buffer)) {
+    try (var out = JdbcZlibChunks.deflate(chunks, buffer)) {
       if (value instanceof FileChannel file) {
         Channels.newInputStream(file.position(0)).transferTo(out);
       } else if (value instanceof byte[] bytes) {
@@ -113,7 +94,6 @@ final class RequestBodies {
         }
       }
     } finally {
-      compressor.end();
       // pack copies each part; save executes its INSERT synchronously before returning.
       CHUNKS.release(buffer);
     }
@@ -130,27 +110,26 @@ final class RequestBodies {
   RequestBodies(RequestRecord source, RequestRecord stored, RequestImageService images) {
     var responses = source.bufferedResponses();
     var delivered = responses.get("responseBody");
-    if (source.status < 400 && delivered != null && delivered.contentEquals(responses.get("upstreamResponseBody"))) {
+    if (source.status >= 400) {
+      // The error log still needs both versions, including a late cancellation.
+      responses.forEach((field, bytes) -> BodyCapture.assign(source, field, bytes.toString(UTF_8)));
+    } else if (delivered != null && delivered.contentEquals(responses.get("upstreamResponseBody"))) {
       add("responseBody,upstreamResponseBody", delivered);
     } else {
-      // Rewritten and interrupted responses need their own text, including in the error log.
-      responses.forEach((field, bytes) -> BodyCapture.assign(source, field, bytes.toString(UTF_8)));
-      int threshold = threshold(Objects.equals(source.responseBody, source.upstreamResponseBody));
-      stored.responseBody = include("responseBody", source.responseBody, source.responseBody, threshold);
-      stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, threshold);
+      responses.forEach(this::add);
     }
+    // Already materialized, different response strings keep their existing inline representation.
+    int responseLimit = Objects.equals(source.responseBody, source.upstreamResponseBody) ? CHUNK_MIN_CHARS : BodyCapture.INLINE + 1;
+    stored.responseBody = include("responseBody", source.responseBody, source.responseBody, responseLimit);
+    stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, responseLimit);
     source.captures().forEach(this::add);
     source.packedRequests().forEach(this::add);
     String preview = images.externalize(source.requestBody);
     boolean sameRequest = Objects.equals(source.requestBody, source.upstreamRequestBody);
-    int threshold = streams.isEmpty() ? threshold(sameRequest) : REQUEST_MIN_CHARS;
+    int threshold = streams.isEmpty() ? CHUNK_MIN_CHARS : REQUEST_MIN_CHARS;
     stored.requestBody = include("requestBody", source.requestBody, preview, threshold);
     stored.upstreamRequestBody = include("upstreamRequestBody", source.upstreamRequestBody,
         sameRequest ? preview : images.externalize(source.upstreamRequestBody), threshold);
-  }
-
-  private static int threshold(boolean shared) {
-    return shared ? SHARED_MIN_CHARS : BodyCapture.INLINE + 1;
   }
 
   private String include(String field, String text, String preview, int threshold) {
@@ -172,17 +151,7 @@ final class RequestBodies {
       insert.setString(1, id);
       for (var entry : streams.entrySet()) {
         insert.setString(2, entry.getValue());
-        OutputStream chunks = new OutputStream() {
-          int seq;
-          @Override public void write(int b) { throw new UnsupportedOperationException(); }
-          @Override public void write(byte[] bytes, int offset, int length) throws IOException {
-            try {
-              insert.setInt(3, seq++);
-              insert.setBytes(4, length == bytes.length ? bytes : Arrays.copyOfRange(bytes, offset, offset + length));
-              insert.executeUpdate();
-            } catch (SQLException e) { throw new IOException(e); }
-          }
-        };
+        OutputStream chunks = JdbcZlibChunks.inserts(insert, 3, 4);
         if (entry.getKey() instanceof byte[][] packed) {
           for (byte[] chunk : packed) chunks.write(chunk);
           continue;
@@ -216,7 +185,7 @@ final class RequestBodies {
 
   static void restore(Connection db, RequestRecord record, java.util.function.Supplier<Writer> stream) throws Exception {
     Map<String, BodyWriter> markers = new HashMap<>();
-    try (PreparedStatement slots = db.prepareStatement("SELECT fields FROM request_body_chunks WHERE request_id=? AND seq=0")) {
+    try (PreparedStatement slots = db.prepareStatement("SELECT DISTINCT fields FROM request_body_chunks WHERE request_id=?")) {
       slots.setString(1, record.id);
       try (ResultSet rows = slots.executeQuery()) {
         while (rows.next()) {
@@ -283,29 +252,11 @@ final class RequestBodies {
   }
 
   private static void transfer(Connection db, String id, String fields, Writer out) throws Exception {
-    try (var query = db.prepareStatement("SELECT data FROM request_body_chunks WHERE request_id=? AND fields=? ORDER BY seq")) {
+    try (var query = db.prepareStatement("SELECT seq,data FROM request_body_chunks WHERE request_id=? AND fields=? ORDER BY seq")) {
       query.setString(1, id);
       query.setString(2, fields);
-      try (ResultSet rows = query.executeQuery()) {
-        InputStream chunks = new InputStream() {
-          ByteArrayInputStream part;
-          private boolean availablePart() throws IOException {
-            if (part != null && part.available() > 0) return true;
-            try {
-              if (!rows.next()) return false;
-              part = new ByteArrayInputStream(rows.getBytes(1));
-              return true;
-            } catch (SQLException e) { throw new IOException(e); }
-          }
-          @Override public int read() throws IOException { return availablePart() ? part.read() : -1; }
-          @Override public int read(byte[] bytes, int offset, int length) throws IOException {
-            if (length == 0) return 0;
-            return availablePart() ? part.read(bytes, offset, length) : -1;
-          }
-        };
-        try (var reader = new InputStreamReader(new InflaterInputStream(chunks), UTF_8)) {
-          reader.transferTo(out);
-        }
+      try (ResultSet rows = query.executeQuery(); var reader = new InputStreamReader(JdbcZlibChunks.inflate(rows), UTF_8)) {
+        reader.transferTo(out);
       }
     }
   }
