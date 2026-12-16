@@ -15,6 +15,7 @@ import nexus.io.tio.utils.hutool.FastByteArrayOutputStream;
 /** The threshold controls memory, not the number of bytes retained. */
 final class BodyCapture extends OutputStream {
   static final int INLINE = 768 * 1024;
+  private static final int SHARED_RESPONSE = 64 * 1024;
   private final int limit;
   private FastByteArrayOutputStream memory = new FastByteArrayOutputStream();
   private FileChannel file;
@@ -37,13 +38,14 @@ final class BodyCapture extends OutputStream {
     memory = null;
   }
 
-  // Decide whether to spill before writing any part of the frame.
+  // WebSocket payloads are immutable, not pooled. Decide whether to spill before writing the prefix.
   void writeFrame(byte[] prefix, byte[] payload, byte[] suffix) {
     if (failed) return;
     try {
       prepare(prefix.length + payload.length + suffix.length);
       sink.write(prefix);
-      sink.write(payload);
+      if (memory != null && payload.length >= SHARED_RESPONSE) memory.writeShared(payload);
+      else sink.write(payload);
       sink.write(suffix);
     } catch (IOException e) { failed = true; }
   }
@@ -84,7 +86,7 @@ final class BodyCapture extends OutputStream {
   }
 
   void finish(RequestRecord record, String... fields) {
-    boolean defer = memory != null && record.stream && !failed && memory.size() >= 64 * 1024;
+    boolean defer = memory != null && record.stream && !failed && memory.size() >= SHARED_RESPONSE;
     String text = null;
     for (String field : fields) {
       boolean request = field.equals("requestBody") || field.equals("upstreamRequestBody");

@@ -34,6 +34,11 @@ public class ResponsesWebSocketHandler implements IWebSocketHandler {
     return null;
   }
 
+  @Override public Object onTextFrame(WebSocketRequest request, ChannelContext channel) {
+    Aop.get(ProxyWebSocketService.class).textFrame(channel, request.getBody());
+    return null;
+  }
+
   public Object onBytes(WebSocketRequest request, byte[] bytes, ChannelContext channel) {
     Aop.get(ProxyWebSocketService.class).bytes(channel, bytes);
     return null;

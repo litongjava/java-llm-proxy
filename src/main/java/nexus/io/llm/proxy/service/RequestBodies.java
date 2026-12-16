@@ -21,14 +21,21 @@ final class RequestBodies {
 
   /** Called after queuing a WebSocket send. Leave retry input and media preview processing intact. */
   static void stage(RequestRecord record, String[] outgoing) {
+    stage(record, outgoing, null);
+  }
+
+  static void stage(RequestRecord record, String[] outgoing, byte[] ascii) {
     String original = record.requestBody;
-    if (original != null && original.length() > BodyCapture.INLINE && !RequestImageService.mayContainMedia(original)) {
+    if (ascii != null) {
+      record.packRequest("requestBody", pack(ascii));
+    } else if (original != null && original.length() > BodyCapture.INLINE && !RequestImageService.mayContainMedia(original)) {
       record.packRequest("requestBody", pack(original));
       record.requestBody = null;
     }
+    if (outgoing == null) return;
     byte[][] packed = null;
     if (outgoing.length > 1 || outgoing[0].length() > BodyCapture.INLINE) {
-      if (original != null && record.requestBody == null && matches(original, outgoing)) {
+      if (record.requestBody == null && (original != null || ascii != null) && matches(original, ascii, outgoing)) {
         packed = record.packedRequests().get("requestBody");
       } else if (!RequestImageService.mayContainMedia(outgoing)) {
         packed = pack(outgoing);
@@ -38,16 +45,21 @@ final class RequestBodies {
     record.upstreamRequestBody = packed != null ? null : outgoing.length == 1 ? outgoing[0] : String.join("", outgoing);
   }
 
-  private static boolean matches(String original, String[] parts) {
+  private static boolean matches(String original, byte[] ascii, String[] parts) {
     int offset = 0;
     for (String part : parts) {
-      if (!original.startsWith(part, offset)) return false;
-      offset += part.length();
+      if (ascii != null) {
+        if (part.length() > ascii.length - offset) return false;
+        for (int i = 0; i < part.length(); i++) if (ascii[offset++] != part.charAt(i)) return false;
+      } else {
+        if (!original.startsWith(part, offset)) return false;
+        offset += part.length();
+      }
     }
-    return offset == original.length();
+    return offset == (ascii == null ? original.length() : ascii.length);
   }
 
-  private static byte[][] pack(String... parts) {
+  private static byte[][] pack(Object parts) {
     List<byte[]> chunks = new ArrayList<>();
     OutputStream sink = new OutputStream() {
       @Override public void write(int b) { throw new UnsupportedOperationException(); }
@@ -65,6 +77,8 @@ final class RequestBodies {
     try (var out = new DeflaterOutputStream(new BufferedOutputStream(chunks, CHUNK), compressor, 8192)) {
       if (value instanceof FileChannel file) {
         Channels.newInputStream(file.position(0)).transferTo(out);
+      } else if (value instanceof byte[] bytes) {
+        out.write(bytes);
       } else if (value instanceof FastByteArrayOutputStream memory) {
         memory.writeTo(out);
       } else {

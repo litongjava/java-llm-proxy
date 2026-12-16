@@ -29,10 +29,26 @@ public class RequestImageService {
     return Files.readAllBytes(file);
   }
 
+  private static final String[] MARKERS = {";base64,", "\"base64\"", "\"file_data\"", "\"input_audio\"",
+      "\"input_video\"", "\"inlineData\"", "\"inline_data\""};
+
   static boolean mayContainMedia(String body) {
-    return body != null && (body.contains(";base64,") || body.contains("\"base64\"") || body.contains("\"file_data\"")
-        || body.contains("\"input_audio\"") || body.contains("\"input_video\"")
-        || body.contains("\"inlineData\"") || body.contains("\"inline_data\""));
+    if (body != null) for (String marker : MARKERS) if (body.contains(marker)) return true;
+    return false;
+  }
+
+  // Only bypass the String decoder when byte and character offsets are identical and no preview is needed.
+  static boolean plainAscii(byte[] body) {
+    for (int i = 0; i < body.length; i++) {
+      if (body[i] < 0) return false;
+      if (body[i] != '"' && body[i] != ';') continue;
+      for (String marker : MARKERS) {
+        int j = 0;
+        while (j < marker.length() && i + j < body.length && body[i + j] == marker.charAt(j)) j++;
+        if (j == marker.length()) return false;
+      }
+    }
+    return true;
   }
 
   static boolean mayContainMedia(String[] parts) {

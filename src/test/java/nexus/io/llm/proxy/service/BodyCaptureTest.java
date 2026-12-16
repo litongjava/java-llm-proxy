@@ -102,6 +102,30 @@ public class BodyCaptureTest {
     assertEquals("b".repeat(65536), loaded.responseBody);
   }
 
+  @Test public void largeWebSocketEventSharesPayloadUntilStorageAndForksOnRewrite() throws Exception {
+    byte[] payload = text.getBytes(UTF_8);
+    try (var capture = new ProxyWebSocketService.EventCapture()) {
+      capture.write(payload, payload);
+      capture.write("original".getBytes(UTF_8), "rewritten".getBytes(UTF_8));
+      capture.finish(record);
+    }
+    var sink = new java.io.ByteArrayOutputStream() {
+      boolean shared;
+      @Override public void write(byte[] bytes, int offset, int length) {
+        if (bytes == payload) shared = true;
+        super.write(bytes, offset, length);
+      }
+    };
+    record.bufferedResponses().get("responseBody").writeTo(sink);
+    assertTrue(sink.shared);
+    String prefix = "data: " + text + "\n\ndata: ";
+    assertEquals(prefix + "rewritten\n\n", sink.toString(UTF_8));
+    storage.record(record);
+    RequestRecord loaded = storage.detail(record.id);
+    assertEquals(prefix + "original\n\n", loaded.upstreamResponseBody);
+    assertEquals(prefix + "rewritten\n\n", loaded.responseBody);
+  }
+
   @Test public void rolledBackSharedCaptureCanBeSavedAgain() throws Exception {
     String value = "中".repeat(22000);
     try (var capture = new BodyCapture(BodyCapture.INLINE)) {
@@ -228,6 +252,47 @@ public class BodyCaptureTest {
     var saved = storage.detail(record.id);
     assertEquals(first, saved.requestBody);
     assertEquals("rejected" + first, saved.upstreamRequestBody);
+  }
+
+  @Test public void byteCapturePreservesEscapesAndOnlySharesIdenticalPayloads() throws Exception {
+    String text = "{\"input\":\"" + "x".repeat(BodyCapture.INLINE) + "\\n\\u4e2d\"}";
+    byte[] bytes = text.getBytes(UTF_8);
+    assertTrue(RequestImageService.plainAscii(bytes));
+    RequestBodies.stage(record, new String[]{text.substring(0, 30), text.substring(30)}, bytes);
+    assertNotNull(record.packedRequests().get("requestBody"));
+    assertSame(record.packedRequests().get("requestBody"), record.packedRequests().get("upstreamRequestBody"));
+    try (var capture = new ProxyWebSocketService.EventCapture()) {
+      capture.incoming = bytes;
+      capture.prepared(new String[]{text, " "});
+      capture.sent(record);
+      assertNull(capture.incoming);
+      capture.finish(record);
+    }
+    assertNotSame(record.packedRequests().get("requestBody"), record.packedRequests().get("upstreamRequestBody"));
+    storage.record(record);
+    var saved = storage.detail(record.id);
+    assertEquals(text, saved.requestBody);
+    assertEquals(text + " ", saved.upstreamRequestBody);
+  }
+
+  @Test public void rejectionBeforePreparingUpstreamRetainsRawInput() throws Exception {
+    String text = "a".repeat(BodyCapture.INLINE + 1);
+    try (var capture = new ProxyWebSocketService.EventCapture()) {
+      capture.incoming = text.getBytes(UTF_8);
+      capture.finish(record);
+    }
+    var error = new StringWriter();
+    RequestBodies.writeError(record, error);
+    assertEquals(text, JSON.parseObject(error.toString()).getString("requestBody"));
+    assertNull(record.upstreamRequestBody);
+  }
+
+  @Test public void byteCaptureDefersUnicodeAndMediaToTheTextPath() {
+    for (String marker : new String[]{"中🙂", ";base64,", "\"base64\"", "\"file_data\"", "\"input_audio\"",
+        "\"input_video\"", "\"inlineData\"", "\"inline_data\""}) {
+      assertFalse(RequestImageService.plainAscii(("prefix" + marker).getBytes(UTF_8)));
+    }
+    assertTrue(RequestImageService.plainAscii("\"input\";base64".getBytes(UTF_8)));
   }
 
   @Test public void stagingLeavesMediaForPreviewAndSmallTextInline() {
