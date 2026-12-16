@@ -15,7 +15,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONException;
 import com.jfinal.kit.Kv;
 import nexus.io.jfinal.aop.Aop;
@@ -514,7 +513,7 @@ public class ProxyWebSocketService {
           } else {
             Kv event;
             if (data.length == 0) { protocolError(); return; }
-            try { event = ProxyJson.object(JSON.parse(data)); }
+            try { event = ProxyJson.object(EventEnvelope.read(data)); }
             catch (RuntimeException invalid) { protocolError(); return; }
             // Inspect gateway error envelopes without reserializing the client's frame.
             String type = !event.containsKey("type") && event.get("error") != null ? "error" : ProxyJson.text(event, "type", "");
@@ -546,7 +545,7 @@ public class ProxyWebSocketService {
       while (!prelude.isEmpty()) {
         Prelude held = prelude.removeFirst();
         // Retain only wire bytes while undecided; never charge a prelude that was discarded on retry.
-        track(held.type(), ProxyJson.object(JSON.parse(held.data())), held.data(), held.data());
+        track(held.type(), ProxyJson.object(EventEnvelope.read(held.data())), held.data(), held.data());
         if (!relay(new WebSocketResponse(held.data()))) { return false; }
       }
       preludeBytes = 0;

@@ -5,7 +5,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import com.alibaba.fastjson2.JSON;
-import com.alibaba.fastjson2.JSONFactory;
 import com.alibaba.fastjson2.JSONWriter;
 import com.jfinal.kit.Kv;
 import nexus.io.jfinal.aop.Aop;
@@ -84,7 +83,7 @@ public class ProtocolFormatService {
   Kv usageFrame(RequestRecord record, byte[] frame, int from, int size) {
     Kv event = SseFrameReader.data(frame, from, size, (bytes, offset, length) -> {
       if (length == 0 || Arrays.equals(bytes, offset, offset + length, DONE, 0, DONE.length)) return null;
-      try { return asObject(JSON.parse(bytes, offset, length, java.nio.charset.StandardCharsets.UTF_8, JSONFactory.createReadContext())); }
+      try { return asObject(EventEnvelope.read(bytes, offset, length)); }
       catch (RuntimeException ignored) { return Kv.create(); }
     });
     if (event == null) {
