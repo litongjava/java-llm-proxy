@@ -178,6 +178,79 @@ public class ProxyAllocationTest extends TestCase {
     }
   }
 
+  public void testDirectSseSharesOnlyTheUnchangedResponse() throws Exception {
+    String first = ": ping\r\n\r\n";
+    String wire = first + "data: " + "中🙂".repeat(12000);
+    for (int limit : new int[] { 32, BodyCapture.INLINE }) {
+      RequestRecord record = streamCapture(wire, limit, false, false);
+      try {
+        assertEquals(200, record.status);
+        if (limit == 32) {
+          assertSame(record.captures().get("upstreamResponseBody"), record.captures().get("responseBody"));
+          assertEquals(wire, fileText(record, "responseBody"));
+        } else {
+          var bytes = record.bufferedResponses().get("responseBody");
+          assertSame(record.bufferedResponses().get("upstreamResponseBody"), bytes);
+          assertEquals(wire, bytes.toString(StandardCharsets.UTF_8));
+        }
+      } finally { record.captures().values().forEach(BodyCapture::close); }
+    }
+    RequestRecord changed = streamCapture(first, 4096, false, true);
+    assertEquals(first, changed.upstreamResponseBody);
+    assertEquals(": pong\r\n\r\n", changed.responseBody);
+  }
+
+  public void testClientDisconnectKeepsOnlyForwardedPrefixDespiteReadAhead() throws Exception {
+    String first = "data: 中🙂\n\n";
+    String wire = first + "data: later\n\n";
+    for (int limit : new int[] { 1, 4096 }) {
+      RequestRecord record = streamCapture(wire, limit, true, false);
+      try {
+        assertEquals(499, record.status);
+        assertEquals(wire, limit == 1 ? fileText(record, "upstreamResponseBody") : record.upstreamResponseBody);
+        assertEquals(first, limit == 1 ? fileText(record, "responseBody") : record.responseBody);
+      } finally { record.captures().values().forEach(BodyCapture::close); }
+    }
+  }
+
+  public void testConsumedUpstreamPrefixPreventsSharing() throws Exception {
+    RequestRecord record = new RequestRecord();
+    String wire = "data: earlier\n\ndata: later\n\n";
+    try (var body = new CapturedResponseBody(ResponseBody.create(wire, MediaType.get("text/event-stream")), record, 4096)) {
+      body.source().skip(15);
+      assertFalse(body.claimStream());
+      assertEquals("data: later\n\n", body.string());
+    }
+    assertEquals(wire, record.upstreamResponseBody);
+  }
+
+  private static String fileText(RequestRecord record, String field) throws Exception {
+    return new String(java.nio.channels.Channels.newInputStream(record.captures().get(field).position(0)).readAllBytes(), StandardCharsets.UTF_8);
+  }
+
+  private RequestRecord streamCapture(String wire, int limit, boolean cancel, boolean rewrite) throws Exception {
+    RequestRecord record = new RequestRecord();
+    record.stream = true;
+    record.status = 200;
+    ProxyService proxy = new ProxyService() {
+      @Override boolean sendStreamHeaders(ChannelContext downstream, HttpResponse response) { return true; }
+      @Override boolean sendStreamChunk(ChannelContext downstream, byte[] chunk) { return !cancel; }
+      @Override void endStream(ChannelContext downstream) { }
+      @Override void closeStream(ChannelContext downstream) { }
+      @Override void finish(RequestRecord saved, Provider provider, ProxySettings settings) { }
+    };
+    var body = new CapturedResponseBody(ResponseBody.create(wire, MediaType.get("text/event-stream")), record, limit);
+    Response raw = new Response.Builder().request(new Request.Builder().url("http://localhost/test").build())
+        .protocol(Protocol.HTTP_1_1).code(200).message("OK").body(body).build();
+    Response upstream = UpstreamResponseService.normalizeContentType(raw);
+    var input = body.byteStream();
+    if (rewrite) input = new SseFrameInputStream(input, 4096, frame -> ": pong\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+    proxy.stream(null, null, new HttpResponse(), upstream, record, new Provider(), new ProxySettings(), limit, null,
+        hooks.streamHooks(), new ProxyService.ResponseStream(input, rewrite, "session", "issuer"));
+    assertFalse(record.responseTruncated);
+    return record;
+  }
+
   public void testClientDisconnectIsNotUpstreamFailure() throws Exception {
     RequestRecord record = new RequestRecord();
     record.status = 200;

@@ -82,14 +82,25 @@ final class BodyCapture extends OutputStream {
     }
   }
 
-  BodyCapture fork() {
+  BodyCapture fork() { return fork(Long.MAX_VALUE); }
+
+  BodyCapture fork(long length) {
     BodyCapture copy = new BodyCapture(limit);
     copy.failed = failed;
+    if (length == 0 || failed) return copy;
     try {
-      if (file == null) memory.writeTo(copy);
-      else {
-        file.position(0);
-        Channels.newInputStream(file).transferTo(copy);
+      if (file == null) {
+        if (length >= memory.size()) memory.writeTo(copy);
+        else copy.write(memory.toByteArray(), 0, (int) length);
+      } else {
+        // Positional reads leave the original ready for subsequent WebSocket frames.
+        var target = Channels.newChannel(copy);
+        long end = Math.min(length, file.size());
+        for (long offset = 0; offset < end && !copy.failed;) {
+          long n = file.transferTo(offset, end - offset, target);
+          if (n == 0) { copy.failed = true; break; }
+          offset += n;
+        }
       }
     } catch (IOException e) {
       copy.failed = true;

@@ -548,10 +548,13 @@ public class ProxyService {
   void stream(ChannelContext downstream, String originalBody, HttpResponse response, Response upstream,
       RequestRecord record, Provider provider, ProxySettings settings, int limit, String upstreamBody,
       PluginHookService.StreamHooks streamHooks, ResponseStream events) {
-    BodyCapture capture = settings.captureBodies ? new BodyCapture(limit) : null;
     PluginHookService hooks = Aop.get(PluginHookService.class);
     Kv headers = Kv.create().set(upstream.headers().toMultimap());
     List<byte[]> history = new ArrayList<>();
+    CapturedResponseBody shared = settings.captureBodies && !streamHooks.active() && (events == null || !events.transformed())
+        && upstream.body() instanceof CapturedResponseBody body && body.claimStream() ? body : null;
+    BodyCapture capture = settings.captureBodies && shared == null ? new BodyCapture(limit) : null;
+    long forwarded = 0;
     long index = 0;
     int historyBytes = 0;
     boolean completed = false;
@@ -606,7 +609,9 @@ public class ProxyService {
           history.clear();
           historyBytes = 0;
         }
-        if (capture != null) {
+        if (shared != null) {
+          forwarded += chunk.length;
+        } else if (capture != null) {
           if (chunk == frame) capture.writeFrame(frame);
           else capture.write(chunk);
         }
@@ -625,7 +630,8 @@ public class ProxyService {
       record.error = UpstreamLifecycle.disconnected(downstream) ? "Client disconnected" : "Stream interrupted";
       record.status = UpstreamLifecycle.disconnected(downstream) ? 499 : 502;
     } finally {
-      if (capture != null) capture.finish(record, "responseBody");
+      if (shared != null) shared.finishStream(record, forwarded);
+      else if (capture != null) capture.finish(record, "responseBody");
       finish(record, provider, settings);
       // A complete response ends its chunked body and leaves the connection
       // open for the client's next request. Closing it without a
