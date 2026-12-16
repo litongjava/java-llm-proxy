@@ -2,6 +2,7 @@ package nexus.io.llm.proxy.service;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import java.io.*;
+import java.nio.CharBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.sql.*;
@@ -9,14 +10,16 @@ import java.util.*;
 import java.util.zip.*;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.model.body.RespBodyVo;
+import nexus.io.tio.core.pool.ByteArrayPool;
 import nexus.io.tio.utils.hutool.FastByteArrayOutputStream;
 import nexus.io.tio.utils.json.JsonUtils;
 
 /** Large bodies are independent zlib streams. A row's fields name all identical copies in this request. */
 final class RequestBodies {
-  // Below one chunk the extra transaction, compressor and buffers cost more than a second short string.
+  // When the record already needs a chunk transaction, smaller requests also benefit from compression.
   private static final int SHARED_MIN_CHARS = 64 * 1024;
-  private static final int CHUNK = 65536;
+  private static final int REQUEST_MIN_CHARS = 32 * 1024;
+  private static final ByteArrayPool CHUNKS = new ByteArrayPool(65536, 4);
   private final Map<Object, String> streams = new LinkedHashMap<>();
 
   /** Called after queuing a WebSocket send. Leave retry input and media preview processing intact. */
@@ -72,9 +75,29 @@ final class RequestBodies {
     return chunks.toArray(byte[][]::new);
   }
 
+  // Deflate directly into SQLite-sized chunks instead of copying each write to a second buffer.
+  private static final class ChunkDeflater extends DeflaterOutputStream {
+    private int used;
+
+    ChunkDeflater(OutputStream out, Deflater compressor, byte[] buffer) {
+      super(out, compressor, 1); // The JDK requires a positive size before we can supply our own buffer.
+      buf = buffer;
+    }
+
+    @Override protected void deflate() throws IOException {
+      used += def.deflate(buf, used, buf.length - used);
+      if (used == buf.length || (def.finished() && used > 0)) {
+        int length = used;
+        used = 0;
+        out.write(buf, 0, length);
+      }
+    }
+  }
+
   private static void compress(OutputStream chunks, Object value) throws IOException {
     Deflater compressor = new Deflater(Deflater.BEST_SPEED);
-    try (var out = new DeflaterOutputStream(new BufferedOutputStream(chunks, CHUNK), compressor, 8192)) {
+    byte[] buffer = CHUNKS.acquire();
+    try (var out = new ChunkDeflater(chunks, compressor, buffer)) {
       if (value instanceof FileChannel file) {
         Channels.newInputStream(file.position(0)).transferTo(out);
       } else if (value instanceof byte[] bytes) {
@@ -82,21 +105,18 @@ final class RequestBodies {
       } else if (value instanceof FastByteArrayOutputStream memory) {
         memory.writeTo(out);
       } else {
-        // Writer.write(String) may allocate a body-sized char[]. Share one window across all parts.
-        String[] parts = value instanceof String[] texts ? texts : new String[]{(String) value};
+        // OutputStreamWriter handles split surrogate pairs and reads CharBuffer without a char[] copy.
         try (var writer = new OutputStreamWriter(out, UTF_8)) {
-          char[] window = new char[8192];
-          for (String part : parts) {
-            for (int i = 0; i < part.length();) {
-              int n = Math.min(window.length, part.length() - i);
-              part.getChars(i, i + n, window, 0);
-              writer.write(window, 0, n);
-              i += n;
-            }
-          }
+          if (value instanceof String[] parts) {
+            for (String part : parts) writer.append(CharBuffer.wrap(part));
+          } else writer.append(CharBuffer.wrap((String) value));
         }
       }
-    } finally { compressor.end(); }
+    } finally {
+      compressor.end();
+      // pack copies each part; save executes its INSERT synchronously before returning.
+      CHUNKS.release(buffer);
+    }
   }
 
   private static void unpack(byte[][] chunks, Writer out) throws IOException {
@@ -108,11 +128,6 @@ final class RequestBodies {
   }
 
   RequestBodies(RequestRecord source, RequestRecord stored, RequestImageService images) {
-    String preview = images.externalize(source.requestBody);
-    boolean sameRequest = Objects.equals(source.requestBody, source.upstreamRequestBody);
-    stored.requestBody = include("requestBody", source.requestBody, preview, sameRequest);
-    stored.upstreamRequestBody = include("upstreamRequestBody", source.upstreamRequestBody,
-        sameRequest ? preview : images.externalize(source.upstreamRequestBody), sameRequest);
     var responses = source.bufferedResponses();
     var delivered = responses.get("responseBody");
     if (source.status < 400 && delivered != null && delivered.contentEquals(responses.get("upstreamResponseBody"))) {
@@ -120,18 +135,28 @@ final class RequestBodies {
     } else {
       // Rewritten and interrupted responses need their own text, including in the error log.
       responses.forEach((field, bytes) -> BodyCapture.assign(source, field, bytes.toString(UTF_8)));
-      boolean sameResponse = Objects.equals(source.responseBody, source.upstreamResponseBody);
-      stored.responseBody = include("responseBody", source.responseBody, source.responseBody, sameResponse);
-      stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, sameResponse);
+      int threshold = threshold(Objects.equals(source.responseBody, source.upstreamResponseBody));
+      stored.responseBody = include("responseBody", source.responseBody, source.responseBody, threshold);
+      stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, threshold);
     }
     source.captures().forEach(this::add);
     source.packedRequests().forEach(this::add);
+    String preview = images.externalize(source.requestBody);
+    boolean sameRequest = Objects.equals(source.requestBody, source.upstreamRequestBody);
+    int threshold = streams.isEmpty() ? threshold(sameRequest) : REQUEST_MIN_CHARS;
+    stored.requestBody = include("requestBody", source.requestBody, preview, threshold);
+    stored.upstreamRequestBody = include("upstreamRequestBody", source.upstreamRequestBody,
+        sameRequest ? preview : images.externalize(source.upstreamRequestBody), threshold);
   }
 
-  private String include(String field, String text, String preview, boolean shared) {
+  private static int threshold(boolean shared) {
+    return shared ? SHARED_MIN_CHARS : BodyCapture.INLINE + 1;
+  }
+
+  private String include(String field, String text, String preview, int threshold) {
     if (text == null) return null;
     boolean changed = !text.equals(preview);
-    if (!changed && text.length() <= BodyCapture.INLINE && (!shared || text.length() < SHARED_MIN_CHARS)) return text;
+    if (!changed && text.length() < threshold) return text;
     add(field, text);
     return changed && preview.length() <= BodyCapture.INLINE ? preview : null;
   }

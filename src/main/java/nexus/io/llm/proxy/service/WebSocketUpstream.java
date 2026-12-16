@@ -76,7 +76,7 @@ final class WebSocketUpstream {
     else send(WebSocketText.ofParts(parts));
   }
   void send(String message) {
-    if (message.length() < 1024 * 1024) {
+    if (message.length() < 32 * 1024) {
       byte[] bytes = message.getBytes(StandardCharsets.UTF_8);
       enqueue(bytes.length, () -> socket.send(bytes, false));
     } else {

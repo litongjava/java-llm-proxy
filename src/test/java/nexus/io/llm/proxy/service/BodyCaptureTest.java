@@ -196,7 +196,8 @@ public class BodyCaptureTest {
     byte[][] first = record.packedRequests().get("requestBody");
     assertNotNull(first);
     assertSame(first, record.packedRequests().get("upstreamRequestBody"));
-    RequestBodies.stage(record, new String[]{"[\"", original, "\"]"});
+    // Split the surrogate pair between independently queued parts.
+    RequestBodies.stage(record, new String[]{"[\"", original.substring(0, 8192), original.substring(8192), "\"]"});
     assertSame(first, record.packedRequests().get("requestBody"));
     assertNotSame(first, record.packedRequests().get("upstreamRequestBody"));
     try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));

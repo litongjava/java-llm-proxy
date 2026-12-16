@@ -38,14 +38,27 @@ final class BodyCapture extends OutputStream {
     memory = null;
   }
 
-  // WebSocket payloads are immutable, not pooled. Decide whether to spill before writing the prefix.
+  // Only for immutable, non-pooled SSE frames and WebSocket payloads.
+  void writeFrame(byte[] frame) {
+    if (failed) return;
+    try {
+      prepare(frame.length);
+      appendFrame(frame);
+    } catch (IOException e) { failed = true; }
+  }
+
+  private void appendFrame(byte[] payload) throws IOException {
+    if (memory != null && payload.length >= SHARED_RESPONSE) memory.writeShared(payload);
+    else sink.write(payload);
+  }
+
+  // Decide whether to spill before writing the prefix.
   void writeFrame(byte[] prefix, byte[] payload, byte[] suffix) {
     if (failed) return;
     try {
       prepare(prefix.length + payload.length + suffix.length);
       sink.write(prefix);
-      if (memory != null && payload.length >= SHARED_RESPONSE) memory.writeShared(payload);
-      else sink.write(payload);
+      appendFrame(payload);
       sink.write(suffix);
     } catch (IOException e) { failed = true; }
   }

@@ -107,6 +107,32 @@ public class ProxyWebSocketServiceTest {
     } finally { EnvUtils.set("proxy.data-dir", previous); }
   }
 
+  @Test public void mediumRequestsJoinExistingChunkTransactionWithoutMergingDistinctBodies() throws Exception {
+    String previous = EnvUtils.get("proxy.data-dir");
+    var root = folder.getRoot().toPath();
+    EnvUtils.set("proxy.data-dir", root.toString());
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db")); var sql = db.createStatement()) {
+      StorageService storage = new StorageService();
+      RequestRecord record = new RequestRecord();
+      record.responseBody = record.upstreamResponseBody = "r".repeat(65536);
+      for (int size : new int[]{32767, 32768, 65535}) {
+        record.id = "medium" + size;
+        record.requestBody = "a".repeat(size - 3) + "中🙂";
+        record.upstreamRequestBody = "b".repeat(size);
+        storage.record(record);
+        try (var row = sql.executeQuery("SELECT count(*) FROM request_body_chunks WHERE request_id='" + record.id + "' AND seq=0")) {
+          assertTrue(row.next());
+          assertEquals(size < 32768 ? 1 : 3, row.getInt(1));
+        }
+        var restored = storage.detail(record.id);
+        assertEquals(record.requestBody, restored.requestBody);
+        assertEquals(record.upstreamRequestBody, restored.upstreamRequestBody);
+        assertEquals(record.responseBody, restored.responseBody);
+        assertEquals(record.upstreamResponseBody, restored.upstreamResponseBody);
+      }
+    } finally { EnvUtils.set("proxy.data-dir", previous); }
+  }
+
   @Test public void adaptedErrorForksEvenAfterSpillAndDeletesWithRequest() throws Exception {
     String previous = EnvUtils.get("proxy.data-dir");
     var root = folder.getRoot().toPath();

@@ -23,8 +23,6 @@ import nexus.io.tio.http.common.HttpRequest;
 import nexus.io.tio.http.common.HttpResponse;
 import nexus.io.tio.http.common.sse.SseFrameReader;
 import nexus.io.tio.http.server.util.SseEmitter;
-import nexus.io.tio.http.common.encoder.ChunkEncoder;
-import nexus.io.http.common.sse.ChunkedPacket;
 import nexus.io.tio.utils.environment.EnvUtils;
 import nexus.io.tio.utils.json.JsonUtils;
 import nexus.io.tio.utils.snowflake.SnowflakeIdUtils;
@@ -608,7 +606,10 @@ public class ProxyService {
           history.clear();
           historyBytes = 0;
         }
-        if (capture != null) capture.write(chunk);
+        if (capture != null) {
+          if (chunk == frame) capture.writeFrame(frame);
+          else capture.write(chunk);
+        }
         if (!sendStreamChunk(downstream, chunk)) {
           throw new DownstreamDisconnectedException();
         }
@@ -645,7 +646,7 @@ public class ProxyService {
   }
 
   void endStream(ChannelContext downstream) {
-    Tio.bSend(downstream, new ChunkedPacket(ChunkEncoder.encodeChunk(new byte[0])));
+    SseEmitter.pushChunk(downstream, new byte[0]);
   }
 
   private static class DownstreamDisconnectedException extends IOException {

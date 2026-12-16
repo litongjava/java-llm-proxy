@@ -18,6 +18,29 @@ import nexus.io.tio.http.common.HttpResponse;
 import java.io.ByteArrayOutputStream;
 
 public class ProxyAllocationTest extends TestCase {
+  public void testLargeSseCaptureKeepsOwnedFramesAndCopiesReusableBuffers() throws Exception {
+    byte[] frame = ("data: " + "中文🙂".repeat(9000) + "\n\n").getBytes(StandardCharsets.UTF_8);
+    byte[] reusable = frame.clone();
+    RequestRecord record = new RequestRecord();
+    record.stream = true;
+    try (var capture = new BodyCapture(BodyCapture.INLINE)) {
+      capture.writeFrame(frame);
+      capture.write(reusable);
+      reusable[0] = 0;
+      capture.finish(record, "responseBody");
+    }
+    var sink = new ByteArrayOutputStream() {
+      boolean shared;
+      @Override public void write(byte[] bytes, int offset, int length) {
+        if (bytes == frame) shared = true;
+        super.write(bytes, offset, length);
+      }
+    };
+    record.bufferedResponses().get("responseBody").writeTo(sink);
+    assertTrue(sink.shared);
+    assertEquals(new String(frame, StandardCharsets.UTF_8).repeat(2), sink.toString(StandardCharsets.UTF_8));
+  }
+
   private final PluginHookService hooks = new PluginHookService() {
     @Override List<NativePlugin> enabled(String capability) { return List.of(); }
   };

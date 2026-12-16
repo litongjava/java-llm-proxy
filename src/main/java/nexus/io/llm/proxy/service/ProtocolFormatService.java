@@ -1,9 +1,11 @@
 package nexus.io.llm.proxy.service;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONFactory;
 import com.alibaba.fastjson2.JSONWriter;
 import com.jfinal.kit.Kv;
 import nexus.io.jfinal.aop.Aop;
@@ -13,6 +15,8 @@ import nexus.io.tio.http.common.sse.SseFrameReader;
 import nexus.io.tio.utils.json.JsonUtils;
 
 public class ProtocolFormatService {
+  private static final byte[] DONE = "[DONE]".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
   public FormattedRequest format(RequestRecord record) {
     Kv request = object(record.requestBody);
     String protocol = record.protocol;
@@ -74,16 +78,18 @@ public class ProtocolFormatService {
   }
 
   Kv usageFrame(RequestRecord record, byte[] frame) {
-    String data = SseFrameReader.data(frame);
-    if (data == null) {
+    Kv event = SseFrameReader.data(frame, (bytes, offset, length) -> {
+      if (length == 0 || Arrays.equals(bytes, offset, offset + length, DONE, 0, DONE.length)) return null;
+      try { return asObject(JSON.parse(bytes, offset, length, java.nio.charset.StandardCharsets.UTF_8, JSONFactory.createReadContext())); }
+      catch (RuntimeException ignored) { return Kv.create(); }
+    });
+    if (event == null) {
       // A few providers return a bare JSON object with an SSE content type.
       int start = 0;
       while (start < frame.length && Character.isWhitespace(frame[start])) start++;
       if (start < frame.length && frame[start] == '{') usage(record, new String(frame, java.nio.charset.StandardCharsets.UTF_8));
       return null;
     }
-    if (data.isEmpty() || "[DONE]".equals(data)) return null;
-    Kv event = object(data);
     usageEvent(record, event);
     return event;
   }

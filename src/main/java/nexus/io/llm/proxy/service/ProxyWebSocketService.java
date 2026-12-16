@@ -565,12 +565,31 @@ public class ProxyWebSocketService {
     }
 
     boolean observe(String type, Kv event, byte[] original, byte[] payload) throws Exception {
-      Kv response = ProxyJson.object(event.get("response"));
+      if ("error".equals(type) || "response.failed".equals(type)) {
+        return observeFailure(type, event, original, payload);
+      }
+      if (record == null) { return true; }
+      pending = null; // No replay after any event has been delivered.
+      track(type, event, original, payload);
+      if ("response.cancelled".equals(type)) {
+        finish(499, "Response cancelled");
+      } else if ("response.completed".equals(type) || "response.done".equals(type) || "response.incomplete".equals(type)) {
+        String id = ProxyJson.object(event.get("response")).getStr("id");
+        if (id != null) { responseIds.put(id, record.model); }
+        finish(200, null);
+      }
+      return true;
+    }
+
+    boolean observeFailure(String type, Kv event, byte[] original, byte[] payload) throws Exception {
       Kv error = ProxyJson.object(event.get("error"));
-      if (error.isEmpty()) { error = ProxyJson.object(response.get("error")); }
-      if (error.isEmpty() && "error".equals(type)) { error = event; }
-      boolean failed = "error".equals(type) || "response.failed".equals(type);
-      boolean expired = failed && "websocket_connection_limit_reached".equals(error.getStr("code"));
+      if (error.isEmpty()) {
+        error = ProxyJson.object(ProxyJson.object(event.get("response")).get("error"));
+        if (error.isEmpty() && "error".equals(type)) {
+          error = event;
+        }
+      }
+      boolean expired = "websocket_connection_limit_reached".equals(error.getStr("code"));
       if (expired) { detach(); }
       if (record == null) { return true; }
       int defaultStatus = switch (ProxyJson.text(error, "code", "")) {
@@ -582,7 +601,7 @@ public class ProxyWebSocketService {
       };
       int status = (int) ProxyJson.number(event, "status", ProxyJson.number(event, "status_code",
           ProxyJson.number(error, "status", ProxyJson.number(error, "status_code", defaultStatus))));
-      if (failed && !expired) {
+      if (!expired) {
         if (status == 401 && !realtime && pending != null && !record.incremental && refresh()) {
           detach();
           attempt();
@@ -595,17 +614,9 @@ public class ProxyWebSocketService {
           return false;
         }
       }
-      pending = null; // No replay after any event has been delivered.
+      pending = null;
       track(type, event, original, payload);
-      if (failed) {
-        finish(status, ProxyJson.text(error, "message", "Upstream WebSocket response failed"));
-      } else if ("response.cancelled".equals(type)) {
-        finish(499, "Response cancelled");
-      } else if ("response.completed".equals(type) || "response.done".equals(type) || "response.incomplete".equals(type)) {
-        String id = response.getStr("id");
-        if (id != null) { responseIds.put(id, record.model); }
-        finish(200, null);
-      }
+      finish(status, ProxyJson.text(error, "message", "Upstream WebSocket response failed"));
       return true;
     }
 

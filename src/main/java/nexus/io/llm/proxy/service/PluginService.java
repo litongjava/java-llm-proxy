@@ -119,6 +119,7 @@ public class PluginService {
 
   private void refreshLoaded() throws Exception {
     Kv settings = configuration();
+    if (loaded.isEmpty() && !Boolean.TRUE.equals(settings.getBoolean("enabled"))) return;
     Kv configs = ProxyJson.object(settings.get("configs"));
     Kv files = Boolean.TRUE.equals(settings.getBoolean("enabled")) ? discover() : Kv.create();
     for (String id : new ArrayList<>(loaded.keySet())) {
@@ -173,6 +174,7 @@ public class PluginService {
 
   public List<NativePlugin> enabled(String capability) throws Exception {
     refresh();
+    if (loaded.isEmpty()) return List.of();
     return loaded.values().stream().filter(plugin -> plugin.supports(capability)).sorted(Comparator.comparing(plugin -> plugin.id)).toList();
   }
 

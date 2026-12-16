@@ -4,8 +4,26 @@ import java.nio.charset.StandardCharsets;
 import nexus.io.llm.proxy.model.RequestRecord;
 import org.junit.Test;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class StreamUsageAccumulatorTest {
+  @Test public void directFrameReadsOnlyDataAndRetainsUnicodeAndBareJsonFallback() {
+    ProtocolFormatService format = new ProtocolFormatService();
+    RequestRecord record = new RequestRecord();
+    String data = "{\"model\":\"模型🙂\",\"usage\":{\"input_tokens\":11}}";
+    for (String frame : new String[]{"event: result\r\ndata: " + data + "\r\nid: 1\r\n\r\n",
+        "data:" + data.replace(",", ",\ndata:") + "\n\n"}) {
+      assertEquals("模型🙂", format.usageFrame(record, frame.getBytes(StandardCharsets.UTF_8)).getStr("model"));
+      assertEquals(11, record.inputTokens);
+    }
+    for (String empty : new String[]{"data:\n\n", "data: [DONE]\n\n", ": ping\n\n"}) {
+      assertEquals(null, format.usageFrame(record, empty.getBytes(StandardCharsets.UTF_8)));
+    }
+    assertTrue(format.usageFrame(record, "data: {\n\n".getBytes(StandardCharsets.UTF_8)).isEmpty());
+    format.usageFrame(record, data.replace("11", "13").getBytes(StandardCharsets.UTF_8));
+    assertEquals(13, record.inputTokens);
+  }
+
   @Test
   public void readsNativeGeminiThoughtsAndCacheInStreamingAndBufferedResponses() {
     assertGeminiUsage("""
