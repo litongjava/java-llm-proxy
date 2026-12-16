@@ -122,7 +122,12 @@ final class RequestBodies {
     int responseLimit = Objects.equals(source.responseBody, source.upstreamResponseBody) ? CHUNK_MIN_CHARS : BodyCapture.INLINE + 1;
     stored.responseBody = include("responseBody", source.responseBody, source.responseBody, responseLimit);
     stored.upstreamResponseBody = include("upstreamResponseBody", source.upstreamResponseBody, source.upstreamResponseBody, responseLimit);
-    source.captures().forEach(this::add);
+    var files = source.captures();
+    if (files.size() == 2 && sameContent(files.get("responseBody"), files.get("upstreamResponseBody"))) {
+      add("responseBody,upstreamResponseBody", files.get("responseBody"));
+    } else {
+      files.forEach(this::add);
+    }
     source.packedRequests().forEach(this::add);
     String preview = images.inlinePreview(source.requestBody);
     boolean sameRequest = Objects.equals(source.requestBody, source.upstreamRequestBody);
@@ -130,6 +135,31 @@ final class RequestBodies {
     stored.requestBody = include("requestBody", source.requestBody, preview, threshold);
     stored.upstreamRequestBody = include("upstreamRequestBody", source.upstreamRequestBody,
         sameRequest ? preview : images.inlinePreview(source.upstreamRequestBody), threshold);
+  }
+
+  // HTTP captures can spill independently. Compare before opening the write transaction;
+  // compression and error logging rewind their own channels, and StorageService closes both.
+  private static boolean sameContent(FileChannel left, FileChannel right) {
+    if (left == null || right == null) return false;
+    if (left == right) return true;
+    try {
+      if (left.size() != right.size()) return false;
+      var a = Channels.newInputStream(left.position(0));
+      var b = Channels.newInputStream(right.position(0));
+      byte[] block = CHUNKS.acquire();
+      try {
+        int half = block.length / 2;
+        int n;
+        while ((n = a.readNBytes(block, 0, half)) > 0) {
+          if (b.readNBytes(block, half, n) != n || !Arrays.equals(block, 0, n, block, half, half + n)) return false;
+        }
+        return true;
+      } finally {
+        CHUNKS.release(block);
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   static boolean largePreview(String text) { return text != null && text.length() >= CHUNK_MIN_CHARS; }

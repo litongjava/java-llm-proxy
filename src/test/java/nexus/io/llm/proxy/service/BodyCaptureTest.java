@@ -82,6 +82,35 @@ public class BodyCaptureTest {
     assertEquals(text + "2", loaded.responseBody);
   }
 
+  @Test public void separateSpillFilesShareChunksOnlyForByteIdenticalResponses() throws Exception {
+    String prefix = "x".repeat(BodyCapture.INLINE) + "🙂\n";
+    for (String tail : new String[]{"a", "b", ""}) {
+      RequestRecord item = record.copy();
+      item.id = "spill-" + tail;
+      try (var client = new BodyCapture(); var upstream = new BodyCapture()) {
+        upstream.write((prefix + "a").getBytes(UTF_8));
+        client.write(prefix.getBytes(UTF_8));
+        client.write(tail.getBytes(UTF_8));
+        upstream.finish(item, "upstreamResponseBody");
+        client.finish(item, "responseBody");
+      }
+      assertNotSame(item.captures().get("responseBody"), item.captures().get("upstreamResponseBody"));
+      storage.record(item);
+      item.captures().values().forEach(file -> assertFalse(file.isOpen()));
+      var loaded = storage.detail(item.id);
+      assertEquals(prefix + tail, loaded.responseBody);
+      assertEquals(prefix + "a", loaded.upstreamResponseBody);
+      try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));
+          var query = db.prepareStatement("SELECT count(*) FROM request_body_chunks WHERE request_id=? AND seq=0")) {
+        query.setString(1, item.id);
+        try (var rows = query.executeQuery()) {
+          assertTrue(rows.next());
+          assertEquals(tail.equals("a") ? 1 : 2, rows.getInt(1));
+        }
+      }
+    }
+  }
+
   @Test public void rewrittenBodiesDoNotInflateInlineJsonAndRemainIndependent() throws Exception {
     record.requestBody = "a".repeat(65536);
     record.upstreamRequestBody = "b".repeat(65536);
