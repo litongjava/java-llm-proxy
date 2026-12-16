@@ -8,7 +8,9 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import nexus.io.llm.proxy.model.RequestRecord;
+import nexus.io.tio.core.pool.ByteArrayPool;
 import nexus.io.tio.utils.environment.EnvUtils;
 import nexus.io.tio.utils.hutool.FastByteArrayOutputStream;
 
@@ -17,13 +19,46 @@ final class BodyCapture extends OutputStream {
   static final int INLINE = 768 * 1024;
   private static final int SHARED_RESPONSE = 64 * 1024;
   private final int limit;
-  private FastByteArrayOutputStream memory = new FastByteArrayOutputStream();
+  private CaptureBuffer memory = new CaptureBuffer();
   private FileChannel file;
   private OutputStream sink = memory;
   private boolean failed;
 
   BodyCapture() { this(EnvUtils.getInt("proxy.capture.max-bytes", INLINE)); }
   BodyCapture(int limit) { this.limit = Math.min(INLINE, Math.max(0, limit)); }
+
+  // Okio reuses its input segments. Only recycle our own copies, never shared frames.
+  private static final class CaptureBuffer extends FastByteArrayOutputStream {
+    private ArrayList<byte[]> owned;
+
+    @Override public void write(byte[] bytes, int offset, int length) {
+      if (length != ByteArrayPool.BLOCKS.size()) {
+        super.write(bytes, offset, length);
+        return;
+      }
+      byte[] block = ByteArrayPool.BLOCKS.acquire();
+      System.arraycopy(bytes, offset, block, 0, length);
+      if (owned == null) owned = new ArrayList<>();
+      owned.add(block);
+      writeShared(block);
+    }
+
+    void release() {
+      if (owned == null) return;
+      reset();
+      owned.forEach(ByteArrayPool.BLOCKS::release);
+      owned = null;
+    }
+  }
+
+  static void release(RequestRecord record) {
+    var responses = record.bufferedResponses();
+    if (responses.isEmpty()) return;
+    for (var bytes : responses.values()) {
+      if (bytes instanceof CaptureBuffer buffer) buffer.release();
+    }
+    responses.clear();
+  }
 
   private void prepare(int length) throws IOException {
     if (memory == null || length <= limit - memory.size()) return;
@@ -35,6 +70,7 @@ final class BodyCapture extends OutputStream {
     }
     sink = Channels.newOutputStream(file);
     memory.writeTo(sink);
+    memory.release();
     memory = null;
   }
 
@@ -90,8 +126,7 @@ final class BodyCapture extends OutputStream {
     if (length == 0 || failed) return copy;
     try {
       if (file == null) {
-        if (length >= memory.size()) memory.writeTo(copy);
-        else copy.write(memory.toByteArray(), 0, (int) length);
+        memory.writeTo(copy, (int) Math.min(length, memory.size()));
       } else {
         // Positional reads leave the original ready for subsequent WebSocket frames.
         var target = Channels.newChannel(copy);
@@ -128,6 +163,7 @@ final class BodyCapture extends OutputStream {
       }
     }
     file = null; // StorageService now owns the file, including on insert failure.
+    if (!defer && memory != null) memory.release();
     memory = null;
     sink = null;
   }
@@ -144,6 +180,7 @@ final class BodyCapture extends OutputStream {
 
   @Override public void close() {
     if (file != null) close(file);
+    if (memory != null) memory.release();
   }
 
   static void close(FileChannel file) {

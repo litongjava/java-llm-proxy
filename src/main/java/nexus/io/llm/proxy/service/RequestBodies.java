@@ -12,6 +12,7 @@ import nexus.io.db.utils.JdbcZlibChunks;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.model.body.RespBodyVo;
 import nexus.io.tio.core.pool.ByteArrayPool;
+import nexus.io.tio.utils.encoder.Utf8Utils;
 import nexus.io.tio.utils.hutool.FastByteArrayOutputStream;
 import nexus.io.tio.utils.json.JsonUtils;
 
@@ -85,12 +86,17 @@ final class RequestBodies {
         out.write(bytes);
       } else if (value instanceof FastByteArrayOutputStream memory) {
         memory.writeTo(out);
-      } else {
-        // OutputStreamWriter handles split surrogate pairs and reads CharBuffer without a char[] copy.
+      } else if (value instanceof String[] parts) {
+        // A surrogate pair can span two separately queued parts.
         try (var writer = new OutputStreamWriter(out, UTF_8)) {
-          if (value instanceof String[] parts) {
-            for (String part : parts) writer.append(CharBuffer.wrap(part));
-          } else writer.append(CharBuffer.wrap((String) value));
+          for (String part : parts) writer.append(CharBuffer.wrap(part));
+        }
+      } else {
+        byte[] scratch = ByteArrayPool.BLOCKS.acquire();
+        try {
+          Utf8Utils.write((String) value, out, scratch);
+        } finally {
+          ByteArrayPool.BLOCKS.release(scratch);
         }
       }
     } finally {

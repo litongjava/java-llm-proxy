@@ -240,6 +240,25 @@ public class ProxyAllocationTest extends TestCase {
     assertEquals(": pong\r\n\r\n", changed.responseBody);
   }
 
+  public void testStreamCaptureReleasesPrivateBlocksOnlyAfterBothFieldsAreConsumed() throws Exception {
+    for (int remaining : new int[] { 0, 64 }) {
+      // At an exact block boundary a disconnect prevents the next read altogether.
+      String first = "data: " + "x".repeat(8192 * 9 - 8 - remaining) + "\n\n";
+      String wire = first + "data: later\n\n";
+      RequestRecord record = streamCapture(wire, BodyCapture.INLINE, true, false);
+      var original = record.bufferedResponses().get("upstreamResponseBody");
+      var response = record.bufferedResponses().get("responseBody");
+      assertEquals(remaining == 0 ? first : wire, original.toString(StandardCharsets.UTF_8));
+      assertEquals(first, response.toString(StandardCharsets.UTF_8));
+      assertEquals(remaining == 0, original == response);
+      BodyCapture.release(record);
+      BodyCapture.release(record);
+      assertEquals(0, original.size());
+      assertEquals(0, response.size());
+      assertTrue(record.bufferedResponses().isEmpty());
+    }
+  }
+
   public void testClientDisconnectKeepsOnlyForwardedPrefixDespiteReadAhead() throws Exception {
     String first = "data: 中🙂\n\n";
     String wire = first + "data: later\n\n";

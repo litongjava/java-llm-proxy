@@ -92,6 +92,27 @@ public class BodyCaptureTest {
     assertEquals(text, detail.getString("upstreamResponseBody"));
   }
 
+  @Test public void recycledReadsAndSharedFramesKeepIndependentLifetimes() {
+    String first = "a".repeat(8192);
+    String frame = "中🙂".repeat(10000);
+    byte[] shared = frame.getBytes(UTF_8);
+    byte[] scratch = first.getBytes(UTF_8);
+    try (var capture = new BodyCapture(BodyCapture.INLINE)) {
+      capture.write(scratch);
+      java.util.Arrays.fill(scratch, (byte) 'b');
+      capture.write(scratch, 0, 17);
+      capture.writeFrame(shared);
+      capture.write(scratch);
+      capture.finish(record, "responseBody", "upstreamResponseBody");
+    }
+    storage.record(record);
+    BodyCapture.release(record);
+    assertArrayEquals(frame.getBytes(UTF_8), shared);
+    var loaded = storage.detail(record.id);
+    assertEquals(first + "b".repeat(17) + frame + "b".repeat(8192), loaded.responseBody);
+    assertEquals(loaded.responseBody, loaded.upstreamResponseBody);
+  }
+
   @Test public void sameSizeRewritesAndForkedPrefixesStayDistinct() {
     try (var first = new BodyCapture(BodyCapture.INLINE)) {
       first.write(text.getBytes(UTF_8));

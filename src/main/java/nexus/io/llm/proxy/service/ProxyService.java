@@ -718,6 +718,9 @@ public class ProxyService {
       Aop.get(PluginHookService.class).completed(record);
     } catch (RuntimeException error) {
       LOG.error("Could not persist request {}", record.id, error);
+    } finally {
+      // Storage, error logging and completion hooks have finished with both captures.
+      BodyCapture.release(record);
     }
   }
 
