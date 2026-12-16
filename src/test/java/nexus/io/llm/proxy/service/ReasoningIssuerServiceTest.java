@@ -55,6 +55,20 @@ public class ReasoningIssuerServiceTest {
     }
   }
 
+  @Test public void bufferedResponseKeepsTheByteLimitAndSessionBoundary() {
+    Provider account = provider("proxy-1", "sk-a");
+    String issuer = service.issuer(account, "model");
+    String json = "{\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_中\"}]}";
+    service.observeBody("same", issuer, 8 * 1024 * 1024, json);
+    service.observeBody("large", issuer, 8 * 1024 * 1024 + 1, json);
+    service.observeBody("malformed", issuer, 1, "{");
+    for (String session : List.of("same", "large", "malformed", "other")) {
+      Kv request = payload("rs_中");
+      service.filter(request, "responses", session, account, "model");
+      assertEquals("same".equals(session), hasEncrypted(request));
+    }
+  }
+
   @Test public void parsedEventsKeepReasoningOnlyForTheIssuingSession() {
     Provider account = provider("proxy-1", "sk-a");
     String issuer = service.issuer(account, "model");

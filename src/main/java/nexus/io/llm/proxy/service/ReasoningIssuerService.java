@@ -106,16 +106,21 @@ public class ReasoningIssuerService {
     if (body == null) { return response; }
     byte[] bytes = body.bytes();
     if (bytes.length <= MAX_RECORDED_BODY && session != null && !session.isBlank()) {
-      try {
-        Kv value = ProxyJson.parse(new String(bytes, StandardCharsets.UTF_8));
-        for (Object item : ProxyJson.list(value.get("output"))) {
-          record(session, issuer, ProxyJson.object(item));
-        }
-      } catch (RuntimeException ignored) {
-        // Not JSON; leave it untouched.
-      }
+      observeBody(session, issuer, bytes.length, new String(bytes, StandardCharsets.UTF_8));
     }
     return response.newBuilder().body(ResponseBody.create(bytes, body.contentType())).build();
+  }
+
+  void observeBody(String session, String issuer, int length, String json) {
+    if (length > MAX_RECORDED_BODY || session == null || session.isBlank()) return;
+    try {
+      Kv value = ProxyJson.parse(json);
+      for (Object item : ProxyJson.list(value.get("output"))) {
+        record(session, issuer, ProxyJson.object(item));
+      }
+    } catch (RuntimeException ignored) {
+      // Not JSON; leave it untouched.
+    }
   }
 
   private void record(String session, String issuer, Kv item) {

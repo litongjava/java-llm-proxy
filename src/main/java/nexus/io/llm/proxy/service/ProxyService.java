@@ -223,6 +223,7 @@ public class ProxyService {
     response.addHeader("x-request-id", record.id);
     Response upstream;
     ResponseStream responseStream;
+    byte[] bufferedResponse = null;
     Response owned = null;
     try {
       NativePlugin executor = provider.upstreamType == null ? null
@@ -330,13 +331,14 @@ public class ProxyService {
         }
         responseStream = new ResponseStream(events, transformed, issuerSession, issuerIdentity);
         upstream = normalized.newBuilder().removeHeader("Content-Length").build();
-      } else if (normalized.isSuccessful() && "responses".equals(protocol) && normalized.body() != null
-          && normalized.header("Content-Type", "").contains("application/json")) {
-        responseStream = null;
-        upstream = Aop.get(ReasoningIssuerService.class).observeResponse(normalized, issuerSession, issuerIdentity);
       } else {
         responseStream = null;
         upstream = normalized;
+        if (normalized.isSuccessful() && "responses".equals(protocol) && normalized.body() != null
+            && normalized.header("Content-Type", "").contains("application/json")) {
+          // Keep read failures in the credential retry path. Don't rebuild and reread the body.
+          bufferedResponse = normalized.body().bytes();
+        }
       }
     } catch (CredentialRetryState.NextCredential next) {
       throw next;
@@ -397,12 +399,16 @@ public class ProxyService {
       return response;
     }
     try (upstream) {
-      byte[] bytes = upstream.body() == null ? new byte[0] : upstream.body().bytes();
+      byte[] bytes = bufferedResponse != null ? bufferedResponse : upstream.body() == null ? new byte[0] : upstream.body().bytes();
       if (openCodeGo && upstream.code() == 400 && contentType.contains("json")) {
         bytes = OpenCodeGoService.modelError(bytes, record.model);
       }
       if (contentType.contains("json")) {
-        Aop.get(ProtocolFormatService.class).usage(record, new String(bytes, StandardCharsets.UTF_8));
+        String json = new String(bytes, StandardCharsets.UTF_8);
+        if (bufferedResponse != null) {
+          Aop.get(ReasoningIssuerService.class).observeBody(issuerSession, issuerIdentity, bytes.length, json);
+        }
+        Aop.get(ProtocolFormatService.class).usage(record, json);
       }
       byte[] pluginResponse = upstream.isSuccessful() && contentType.contains("json")
           ? hooks.transformResponse(bytes, upstreamProtocol, record, request.getBodyString(), executedPayload)
