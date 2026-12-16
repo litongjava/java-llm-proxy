@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import com.alibaba.fastjson2.util.IOUtils;
 import com.jfinal.kit.Kv;
 import nexus.io.llm.proxy.model.Provider;
 import nexus.io.tio.http.common.sse.SseFrameReader;
@@ -141,18 +142,19 @@ public class ReasoningIssuerService {
   // The typed reader can accept a missing outer brace that the usage reader rejects.
   private static boolean plainObject(byte[] bytes) {
     if (bytes.length < 2 || bytes[0] != '{' || bytes[bytes.length - 1] != '}') return false;
-    boolean quoted = false;
+    // With escapes ruled out we can skip long strings without interpreting braces inside them.
+    if (!IOUtils.isNonSlashASCII(bytes, 0, bytes.length) || IOUtils.indexOfChar(bytes, '$', 0, bytes.length) >= 0) return false;
     int depth = 0;
-    for (byte b : bytes) {
-      if (b < 0 || b == '\\' || b == '$') return false;
-      if (b == '"') quoted = !quoted;
-      else if (!quoted) {
-        if (b == '{') depth++;
-        else if (b == '}') depth--;
-        else if (b == '\'' || b == '/') return false;
-      }
+    for (int i = 0; i < bytes.length; i++) {
+      byte b = bytes[i];
+      if (b == '"') {
+        i = IOUtils.indexOfDoubleQuote(bytes, i + 1, bytes.length);
+        if (i < 0) return false;
+      } else if (b == '{') depth++;
+      else if (b == '}') depth--;
+      else if (b == '\'' || b == '/') return false;
     }
-    return depth == 0 && !quoted;
+    return depth == 0;
   }
 
   private void observeOutput(String session, String issuer, Kv value) {

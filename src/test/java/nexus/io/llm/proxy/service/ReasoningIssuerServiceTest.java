@@ -94,6 +94,16 @@ public class ReasoningIssuerServiceTest {
     }
   }
 
+  @Test public void longBufferedStringsKeepQuotedPunctuationAndRejectSpecialBytesAtTheEnd() {
+    String text = "a}/'b".repeat(32768);
+    String prefix = "{\"metadata\":\"" + text;
+    byte[] bytes = (prefix + "\",\"usage\":{\"input_tokens\":3}}").getBytes(StandardCharsets.UTF_8);
+    assertEquals(text, service.observeBuffered("session", "issuer", bytes).getStr("metadata"));
+    for (String tail : List.of("$ref\"}", "中\"}", "\\n\"}", "}", "\",/*x*/\"n\":1}")) {
+      assertNull(service.observeBuffered("session", "issuer", (prefix + tail).getBytes(StandardCharsets.UTF_8)));
+    }
+  }
+
   @Test public void parsedEventsKeepReasoningOnlyForTheIssuingSession() {
     Provider account = provider("proxy-1", "sk-a");
     String issuer = service.issuer(account, "model");
