@@ -2,10 +2,12 @@ package nexus.io.llm.proxy.service;
 
 import static org.junit.Assert.*;
 
+import java.io.StringWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import nexus.io.llm.proxy.model.RequestRecord;
 import nexus.io.tio.utils.environment.EnvUtils;
+import nexus.io.tio.utils.json.JsonUtils;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -43,6 +45,26 @@ public class LogServiceTest {
     EnvUtils.set("proxy.logs-dir", root.resolve("custom").toString());
     logs.recordError(record);
     assertTrue(Files.isRegularFile(root.resolve("custom/error-123456.log")));
+  }
+
+  @Test public void inlineErrorStreamsAllFourBodiesWithoutBuildingTheWholeLog() throws Exception {
+    String text = "😀中文\n\t\"\\".repeat(32000);
+    record.requestBody = "in:" + text;
+    record.upstreamRequestBody = "out:" + text;
+    record.upstreamResponseBody = "reply:" + text;
+    record.responseBody = "delivered:" + text;
+    var out = new StringWriter() {
+      @Override public void write(String value) {
+        assertTrue(value.length() <= 8192);
+        super.write(value);
+      }
+      @Override public void write(char[] chars, int off, int len) {
+        assertTrue(len <= 8192);
+        super.write(chars, off, len);
+      }
+    };
+    RequestBodies.writeError(record, out);
+    assertEquals(JsonUtils.toJson(record), out.toString());
   }
 
   @Test public void errorLogStreamsPackedFieldsWithoutChangingTheRecord() throws Exception {

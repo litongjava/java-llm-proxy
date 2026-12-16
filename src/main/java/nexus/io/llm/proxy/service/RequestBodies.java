@@ -177,7 +177,7 @@ final class RequestBodies {
 
   static void writeError(RequestRecord record, Writer out) throws Exception {
     if (record.packedRequests().isEmpty() && record.captures().isEmpty()) {
-      out.write(JsonUtils.toJson(record));
+      JsonUtils.writeJson(record, out);
       return;
     }
     RequestRecord copy = record.copy();
