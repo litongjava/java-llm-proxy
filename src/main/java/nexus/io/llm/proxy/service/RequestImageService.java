@@ -3,6 +3,9 @@ package nexus.io.llm.proxy.service;
 import com.alibaba.fastjson2.JSON;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
@@ -40,10 +43,11 @@ public class RequestImageService {
     return false;
   }
 
-  // Only bypass the String decoder when byte and character offsets are identical and no preview is needed.
-  static boolean plainAscii(byte[] body) {
+  // Keep the String path for previews and for its replacement of malformed UTF-8.
+  static boolean plainUtf8(byte[] body) {
+    boolean ascii = true;
     for (int i = 0; i < body.length; i++) {
-      if (body[i] < 0) return false;
+      if (body[i] < 0) ascii = false;
       if (body[i] != '"' && body[i] != ';') continue;
       for (String marker : MARKERS) {
         int j = 0;
@@ -51,7 +55,13 @@ public class RequestImageService {
         if (j == marker.length()) return false;
       }
     }
-    return true;
+    if (ascii) return true;
+    if (!ProxyJson.fastJsonReader()) return false;
+    var decoder = StandardCharsets.UTF_8.newDecoder();
+    var bytes = ByteBuffer.wrap(body);
+    var chars = CharBuffer.allocate(8192);
+    while (decoder.decode(bytes, chars, true).isOverflow()) chars.clear();
+    return !bytes.hasRemaining();
   }
 
   static boolean mayContainMedia(String[] parts) {

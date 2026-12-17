@@ -321,12 +321,20 @@ public class StorageService implements AutoCloseable {
     }
   }
 
+  private static String usageQueueQuery(Connection connection) throws SQLException {
+    // SQLite otherwise walks the entire time index even for an empty queue. Only drive the
+    // join from a small queue: sorting a full backlog would delay the first page.
+    try (Statement probe = connection.createStatement();
+        ResultSet rows = probe.executeQuery("SELECT 1 FROM usage_queue LIMIT 1 OFFSET 1024")) {
+      String from = rows.next() ? "requests r JOIN usage_queue q" : "usage_queue q CROSS JOIN requests r";
+      return "SELECT r.summary FROM " + from + " ON q.id=r.id ORDER BY r.timestamp,r.id LIMIT ?";
+    }
+  }
+
   public List<RequestRecord> queuedUsage(int count) {
     List<RequestRecord> records = new ArrayList<>();
-    try (Connection connection = connection(); PreparedStatement statement = connection.prepareStatement("""
-        SELECT r.summary FROM requests r JOIN usage_queue q ON q.id=r.id
-        ORDER BY r.timestamp,r.id LIMIT ?
-        """)) {
+    try (Connection connection = connection();
+        PreparedStatement statement = connection.prepareStatement(usageQueueQuery(connection))) {
       statement.setInt(1, count);
       try (ResultSet result = statement.executeQuery()) {
         while (result.next()) {

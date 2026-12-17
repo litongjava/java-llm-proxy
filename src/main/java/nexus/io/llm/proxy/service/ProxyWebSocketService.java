@@ -14,8 +14,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import com.alibaba.fastjson2.JSONException;
+import com.alibaba.fastjson2.util.IOUtils;
 import com.jfinal.kit.Kv;
 import nexus.io.jfinal.aop.Aop;
 import nexus.io.llm.proxy.model.Provider;
@@ -42,9 +44,11 @@ public class ProxyWebSocketService {
   private static final Logger LOG = LoggerFactory.getLogger(ProxyWebSocketService.class);
   private static final ResponsesWebSocketSupport SUPPORT = ResponsesWebSocketSupport.INSTANCE;
   private static final long FIRST_EVENT_NANOS = TimeUnit.SECONDS.toNanos(5);
+  private static final long LARGE_REQUEST_BYTES = Runtime.getRuntime().maxMemory() / 16;
   private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1,
       Thread.ofPlatform().daemon().name("proxy-websocket-cleanup").factory());
   private final ConcurrentHashMap<ChannelContext, Session> sessions = new ConcurrentHashMap<>();
+  private final Semaphore largeRequests = new Semaphore(1, true);
   private final long idleNanos = TimeUnit.SECONDS.toNanos(Math.max(1, EnvUtils.getInt("proxy.websocket.idle-timeout-seconds", 600)));
 
   public ProxyWebSocketService() {
@@ -74,16 +78,28 @@ public class ProxyWebSocketService {
     if (session != null) {
       session.lastActivity = System.nanoTime();
       session.submit(() -> {
-        Kv input;
-        byte[] ascii = body != null && !session.realtime && RequestImageService.plainAscii(body) ? body : null;
-        String original = body != null && ascii == null ? new String(body, StandardCharsets.UTF_8) : text;
+        byte[] utf8 = body != null && !session.realtime && RequestImageService.plainUtf8(body) ? body : null;
+        String original = body != null && utf8 == null ? new String(body, StandardCharsets.UTF_8) : text;
+        // Bound the wait on another worker's conversion and packing, not on its upstream response.
+        boolean stagger = utf8 != null && utf8.length >= LARGE_REQUEST_BYTES
+            && !IOUtils.isNonSlashASCII(utf8, 0, utf8.length) && largeRequests.tryAcquire(1, TimeUnit.SECONDS);
         try {
-          input = ascii == null ? ProxyJson.parse(original) : ProxyJson.parseBytes(ascii);
-        } catch (JSONException | IllegalArgumentException invalid) {
-          session.error(400, "invalid_request_error", "Invalid JSON body", null);
-          return;
+          if (session.closed) return;
+          Kv input;
+          try {
+            input = utf8 == null ? ProxyJson.parse(original) : ProxyJson.parseBytes(utf8);
+          } catch (JSONException | IllegalArgumentException invalid) {
+            session.error(400, "invalid_request_error", "Invalid JSON body", null);
+            return;
+          }
+          session.start(input, original, utf8);
+        } finally {
+          if (stagger) {
+            var packing = session.capture == null ? null : session.capture.packing;
+            if (packing == null) largeRequests.release();
+            else packing.whenComplete((ignored, failure) -> largeRequests.release());
+          }
         }
-        session.start(input, original, ascii);
       });
     }
   }
@@ -127,21 +143,26 @@ public class ProxyWebSocketService {
     private CompletableFuture<Void> packing;
     private boolean empty = true;
 
-    void prepared(String[] parts) { outgoing = parts; }
+    void prepared(RequestRecord record, String[] parts) {
+      outgoing = parts;
+      // Release large raw frames while the handshake is in flight. Even a rejection stores this attempt.
+      if (incoming != null && incoming.length >= LARGE_REQUEST_BYTES) pack(record);
+    }
 
-    void sent(RequestRecord record) {
+    void pack(RequestRecord record) {
+      if (outgoing == null) return;
       awaitPacking();
       String[] parts = outgoing;
       outgoing = null;
-      byte[] ascii = incoming;
+      byte[] utf8 = incoming;
       incoming = null;
-      if (ascii == null && parts.length == 1 && parts[0].length() <= BodyCapture.INLINE
+      if (utf8 == null && parts.length == 1 && parts[0].length() <= BodyCapture.INLINE
           && (record.requestBody == null || record.requestBody.length() <= BodyCapture.INLINE)) {
         RequestBodies.stage(record, parts);
       } else {
         // Only the request body fields belong to this job. Join before retry replacement or persistence,
         // not before processing the first upstream event or cancelling the socket.
-        packing = CompletableFuture.runAsync(() -> RequestBodies.stage(record, parts, ascii), Thread::startVirtualThread);
+        packing = CompletableFuture.runAsync(() -> RequestBodies.stage(record, parts, utf8), Thread::startVirtualThread);
       }
     }
 
@@ -252,7 +273,7 @@ public class ProxyWebSocketService {
       });
     }
 
-    void start(Kv input, String original, byte[] ascii) throws Exception {
+    void start(Kv input, String original, byte[] utf8) throws Exception {
       boolean create = "response.create".equals(input.getStr("type"));
       if (!realtime && "response.cancel".equals(input.getStr("type")) && record != null) {
         reject(499, "response_cancelled", "Response cancelled");
@@ -302,7 +323,7 @@ public class ProxyWebSocketService {
         missingPrevious();
         return;
       }
-      if (create) { begin(input, original, ascii, previous != null); }
+      if (create) { begin(input, original, utf8, previous != null); }
       attempt();
     }
 
@@ -318,7 +339,7 @@ public class ProxyWebSocketService {
       endpoint = ResponsesWebSocketSupport.cacheKey(provider, next.model());
     }
 
-    void begin(Kv input, String original, byte[] ascii, boolean incremental) {
+    void begin(Kv input, String original, byte[] utf8, boolean incremental) {
       pending = input;
       record = new RequestRecord();
       record.id = retry.requestId;
@@ -337,7 +358,7 @@ public class ProxyWebSocketService {
       record.requestHeaders = HeaderService.redact(request.getHeaders());
       if (settings.captureBodies) {
         capture = new EventCapture();
-        capture.incoming = ascii;
+        capture.incoming = utf8;
         record.requestBody = original;
       }
     }
@@ -396,7 +417,7 @@ public class ProxyWebSocketService {
       if (status == 101) {
         if (payload != null) {
           upstream.send(payload);
-          if (capture != null) capture.sent(record);
+          if (capture != null) capture.pack(record);
         }
         return;
       }
@@ -446,7 +467,7 @@ public class ProxyWebSocketService {
         outgoing.set("type", "response.create");
       }
       String[] payload = Json.getJson().toJsonParts(outgoing, false);
-      if (capture != null) capture.prepared(payload);
+      if (capture != null) capture.prepared(record, payload);
       return payload;
     }
 

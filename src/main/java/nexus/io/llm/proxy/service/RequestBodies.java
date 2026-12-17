@@ -27,15 +27,15 @@ final class RequestBodies implements AutoCloseable {
   private final Map<Object, String> streams = new LinkedHashMap<>();
   private Map<String, Staged> staged;
 
-  /** Called after queuing a WebSocket send. Leave retry input and media preview processing intact. */
+  /** Pack a prepared WebSocket request without changing retry input or media previews. */
   static void stage(RequestRecord record, String[] outgoing) {
     stage(record, outgoing, null);
   }
 
-  static void stage(RequestRecord record, String[] outgoing, byte[] ascii) {
+  static void stage(RequestRecord record, String[] outgoing, byte[] utf8) {
     String original = record.requestBody;
-    if (ascii != null) {
-      record.packRequest("requestBody", pack(ascii));
+    if (utf8 != null) {
+      record.packRequest("requestBody", pack(utf8));
     } else if (original != null && original.length() > BodyCapture.INLINE && !RequestImageService.mayContainMedia(original)) {
       record.packRequest("requestBody", pack(original));
       record.requestBody = null;
@@ -43,7 +43,7 @@ final class RequestBodies implements AutoCloseable {
     if (outgoing == null) return;
     byte[][] packed = null;
     if (outgoing.length > 1 || outgoing[0].length() > BodyCapture.INLINE) {
-      if (record.requestBody == null && (original != null || ascii != null) && matches(original, ascii, outgoing)) {
+      if (record.requestBody == null && (original != null || utf8 != null) && matches(original, utf8, outgoing)) {
         packed = record.packedRequests().get("requestBody");
       } else if (!RequestImageService.mayContainMedia(outgoing)) {
         packed = pack(outgoing);
@@ -53,18 +53,38 @@ final class RequestBodies implements AutoCloseable {
     record.upstreamRequestBody = packed != null ? null : outgoing.length == 1 ? outgoing[0] : String.join("", outgoing);
   }
 
-  private static boolean matches(String original, byte[] ascii, String[] parts) {
+  private static boolean matches(String original, byte[] utf8, String[] parts) {
     int offset = 0;
     for (String part : parts) {
-      if (ascii != null) {
-        if (part.length() > ascii.length - offset) return false;
-        for (int i = 0; i < part.length(); i++) if (ascii[offset++] != part.charAt(i)) return false;
+      if (utf8 != null) {
+        if (part.length() > utf8.length - offset) return false;
+        for (int i = 0; i < part.length(); i++) {
+          if (utf8[offset] < 0) return matchesUtf8(utf8, parts);
+          if (utf8[offset++] != part.charAt(i)) return false;
+        }
       } else {
         if (!original.startsWith(part, offset)) return false;
         offset += part.length();
       }
     }
-    return offset == (ascii == null ? original.length() : ascii.length);
+    return offset == (utf8 == null ? original.length() : utf8.length);
+  }
+
+  private static boolean matchesUtf8(byte[] utf8, String[] parts) {
+    try (var reader = new InputStreamReader(new ByteArrayInputStream(utf8), UTF_8)) {
+      char[] chars = new char[8192];
+      for (String part : parts) {
+        for (int offset = 0; offset < part.length();) {
+          int n = reader.read(chars, 0, Math.min(chars.length, part.length() - offset));
+          if (n < 0) return false;
+          for (int i = 0; i < n; i++) if (chars[i] != part.charAt(offset + i)) return false;
+          offset += n;
+        }
+      }
+      return reader.read() == -1;
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   private static byte[][] pack(Object parts) {

@@ -49,6 +49,26 @@ public class BodyCaptureTest {
     assertEquals(record.requestBody, storage.detail(record.id).requestBody);
   }
 
+  @Test public void usageQueueKeepsTimestampAndIdOrderAcrossAcknowledgements() throws Exception {
+    assertTrue(storage.queuedUsage(200).isEmpty());
+    try (var connection = DriverManager.getConnection("jdbc:sqlite:" + folder.getRoot().toPath().resolve("proxy.db"));
+        var statement = connection.createStatement()) {
+      statement.executeUpdate("""
+          WITH RECURSIVE ids(n) AS (SELECT 1025 UNION ALL SELECT n-1 FROM ids WHERE n>1)
+          INSERT INTO requests(id,timestamp,summary,body)
+          SELECT printf('%04d',n),n%2,json_object('id',printf('%04d',n)),'{}' FROM ids
+          """);
+    }
+    assertEquals(java.util.List.of("0002", "0004"), storage.queuedUsage(2).stream().map(r -> r.id).toList());
+    storage.acknowledgeUsage(java.util.List.of("0002"));
+    assertEquals(java.util.List.of("0004", "0006"), storage.queuedUsage(2).stream().map(r -> r.id).toList());
+    assertTrue(storage.queuedUsage(0).isEmpty());
+    var remaining = storage.queuedUsage(-1);
+    assertEquals(1024, remaining.size());
+    storage.acknowledgeUsage(remaining.stream().map(r -> r.id).toList());
+    assertTrue(storage.queuedUsage(200).isEmpty());
+  }
+
   @Test public void parallelRecordsAreReadableBeforeAndAfterWriterShutdown() throws Exception {
     try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
       var writes = new java.util.ArrayList<java.util.concurrent.Future<?>>();
@@ -519,11 +539,11 @@ public class BodyCaptureTest {
     String first = "a".repeat(1048576);
     record.requestBody = first;
     try (var capture = new ProxyWebSocketService.EventCapture()) {
-      capture.prepared(new String[]{first});
-      capture.sent(record);
-      capture.prepared(new String[]{"attempt2", first});
-      capture.sent(record);
-      capture.prepared(new String[]{"rejected", first});
+      capture.prepared(record, new String[]{first});
+      capture.pack(record);
+      capture.prepared(record, new String[]{"attempt2", first});
+      capture.pack(record);
+      capture.prepared(record, new String[]{"rejected", first});
       capture.finish(record);
     }
     storage.record(record);
@@ -535,14 +555,15 @@ public class BodyCaptureTest {
   @Test public void byteCapturePreservesEscapesAndOnlySharesIdenticalPayloads() throws Exception {
     String text = "{\"input\":\"" + "x".repeat(BodyCapture.INLINE) + "\\n\\u4e2d\"}";
     byte[] bytes = text.getBytes(UTF_8);
-    assertTrue(RequestImageService.plainAscii(bytes));
+    assertTrue(RequestImageService.plainUtf8(bytes));
     RequestBodies.stage(record, new String[]{text.substring(0, 30), text.substring(30)}, bytes);
     assertNotNull(record.packedRequests().get("requestBody"));
     assertSame(record.packedRequests().get("requestBody"), record.packedRequests().get("upstreamRequestBody"));
     try (var capture = new ProxyWebSocketService.EventCapture()) {
       capture.incoming = bytes;
-      capture.prepared(new String[]{text, " "});
-      capture.sent(record);
+      capture.prepared(record, new String[]{text, " "});
+      capture.pack(record);
+      capture.pack(record);
       assertNull(capture.incoming);
       capture.finish(record);
     }
@@ -565,12 +586,34 @@ public class BodyCaptureTest {
     assertNull(record.upstreamRequestBody);
   }
 
-  @Test public void byteCaptureDefersUnicodeAndMediaToTheTextPath() {
-    for (String marker : new String[]{"中🙂", ";base64,", "\"base64\"", "\"file_data\"", "\"input_audio\"",
+  @Test public void byteCaptureSharesOnlyMatchingUnicodeAcrossSplitSurrogates() {
+    String prefix = "{\"input\":\"" + "x".repeat(8181);
+    String value = prefix + "🙂中\\n\\\"".repeat(160000) + "\",\"模型\":123}";
+    byte[] bytes = value.getBytes(UTF_8);
+    assertTrue(RequestImageService.plainUtf8(bytes));
+    assertEquals(ProxyJson.parse(value), ProxyJson.parseBytes(bytes));
+    String left = value.substring(0, prefix.length() + 1);
+    String right = value.substring(left.length());
+    RequestBodies.stage(record, new String[]{left, "", right}, bytes);
+    assertSame(record.packedRequests().get("requestBody"), record.packedRequests().get("upstreamRequestBody"));
+    RequestBodies.stage(record, new String[]{left, right.replace('中', '文')}, bytes);
+    assertNotSame(record.packedRequests().get("requestBody"), record.packedRequests().get("upstreamRequestBody"));
+    storage.record(record);
+    var saved = storage.detail(record.id);
+    assertEquals(value, saved.requestBody);
+    assertEquals(value.replace('中', '文'), saved.upstreamRequestBody);
+  }
+
+  @Test public void byteCaptureDefersMalformedUtf8AndMediaToTheTextPath() {
+    for (String marker : new String[]{";base64,", "\"base64\"", "\"file_data\"", "\"input_audio\"",
         "\"input_video\"", "\"inlineData\"", "\"inline_data\""}) {
-      assertFalse(RequestImageService.plainAscii(("prefix" + marker).getBytes(UTF_8)));
+      assertFalse(RequestImageService.plainUtf8(("中🙂" + marker).getBytes(UTF_8)));
     }
-    assertTrue(RequestImageService.plainAscii("\"input\";base64".getBytes(UTF_8)));
+    assertTrue(RequestImageService.plainUtf8("\"input\";base64".getBytes(UTF_8)));
+    byte[] invalid = ("🙂".repeat(5000) + "中").getBytes(UTF_8);
+    assertFalse(RequestImageService.plainUtf8(java.util.Arrays.copyOf(invalid, invalid.length - 1)));
+    invalid[1] = 0;
+    assertFalse(RequestImageService.plainUtf8(invalid));
   }
 
   @Test public void stagingLeavesMediaForPreviewAndSmallTextInline() {
