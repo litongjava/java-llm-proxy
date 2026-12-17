@@ -433,6 +433,33 @@ def exercise(proxy, base):
     proxy.configure(groups)
     print('PASS: cancel, concurrent create, cache, config change, HTTP resend, usage exactly once, outbound proxy on both transports')
 
+    # A large cold timeout must not poison another session or a live incremental socket.
+    model = 'group/large-cold'
+    full = {'model': model, 'input': 'silent', 'instructions': 'x' * (2 * 1024 * 1024)}
+    with proxy.socket('cold') as ws:
+        send_frame(ws, dict(full, type='response.create'), True)
+        token = decline(ws, 'first_event_timeout')
+    proxy.call(ROUTE, full, 'cold', {'X-LLM-Proxy-Fallback-Id': token})
+    for session in ('other', 'cold'):
+        with proxy.socket(session) as ws:
+            create(ws, 'ok', model)
+            assert event(ws)['response']['id'] == 'r0'
+            send_frame(ws, dict(full, type='response.create', input='delta', previous_response_id='r0'), True)
+            assert event(ws)['response']['id'] == 'r1'
+    before = len(Mock.gets), len(Mock.turns), len(Mock.posts)
+    with proxy.socket('cold') as ws:
+        send_frame(ws, dict(full, type='response.create'), True)
+        token = decline(ws, 'session_first_event_timeout')
+        assert before == (len(Mock.gets), len(Mock.turns), len(Mock.posts))
+    proxy.call(ROUTE, full, 'cold', {'X-LLM-Proxy-Fallback-Id': token})
+    with proxy.socket('cold') as ws:
+        send_frame(ws, dict(full, type='response.create', input='ok'), True)
+        assert event(ws)['response']['id'] == 'r0'
+    rows = proxy.records('cold')
+    assert [r.get('fallbackReason') for r in rows] == ['first_event_timeout', None, None, 'session_first_event_timeout', None]
+    assert len(Mock.posts) == before[2] + 1 and len(Mock.gets) == before[0] + 1
+    print('PASS: confirmed large cold timeout skips exactly one fresh probe, no cross-session or delta suppression')
+
 
 def run():
     (ROOT/'temp').mkdir(exist_ok=True)

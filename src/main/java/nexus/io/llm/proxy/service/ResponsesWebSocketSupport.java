@@ -14,13 +14,22 @@ final class ResponsesWebSocketSupport {
   static final String CODE = "websocket_not_supported";
   static final String FALLBACK_HEADER = "x-llm-proxy-fallback-id";
   record Endpoint(String url, String model) {}
+  record ColdTurn(String owner, String path, String session, String requestedModel, String provider, String model) {}
   private record Hint(String reason, long expires) {}
-  private record Refusal(String owner, String path, String model, String session, Hint hint) {}
+  private record Refusal(String owner, String path, String model, String session, Hint hint, ColdTurn timeout) {}
   private final LinkedHashMap<Endpoint, Hint> endpoints = new LinkedHashMap<>();
   private final LinkedHashMap<String, Refusal> refusals = new LinkedHashMap<>();
+  private final LinkedHashMap<ColdTurn, Long> backoffs = new LinkedHashMap<>();
   private final LongSupplier clock;
 
   ResponsesWebSocketSupport(LongSupplier clock) { this.clock = clock; }
+
+  static ColdTurn coldTurn(HttpRequest request, String session, String requestedModel, String provider, String model, int bytes) {
+    if (bytes < 2 * 1024 * 1024 || session == null || session.isBlank() || session.length() > 256
+        || !session.equals(request.getHeader("x-dcl-session-id")) || provider == null || provider.isBlank()) { return null; }
+    return new ColdTurn(String.valueOf(request.getLocalAttribute("proxy.owner")), request.getRequestURI(), session,
+        requestedModel, provider, model);
+  }
 
   synchronized String unsupported(Endpoint endpoint) {
     if (endpoint == null) { return null; }
@@ -43,10 +52,15 @@ final class ResponsesWebSocketSupport {
   }
 
   // The client owns the resend. Attach the diagnostic to that one HTTP record, not a second usage row.
-  synchronized void declined(HttpRequest request, String model, String session, String id, String reason) {
+  synchronized void declined(HttpRequest request, String model, String session, String id, String reason, ColdTurn timeout) {
     if (refusals.size() >= 512) { refusals.pollFirstEntry(); }
     refusals.put(id, new Refusal(String.valueOf(request.getLocalAttribute("proxy.owner")), request.getRequestURI(),
-        model, session, new Hint(reason, clock.getAsLong() + TimeUnit.SECONDS.toNanos(60))));
+        model, session, new Hint(reason, clock.getAsLong() + TimeUnit.SECONDS.toNanos(60)), timeout));
+  }
+
+  synchronized boolean skipProbe(ColdTurn turn) {
+    Long until = backoffs.remove(turn);
+    return until != null && clock.getAsLong() < until;
   }
 
   synchronized String consume(HttpRequest request, String model, String session) {
@@ -62,6 +76,13 @@ final class ResponsesWebSocketSupport {
       if (refusal.owner.equals(owner) && refusal.path.equals(request.getRequestURI()) && refusal.model.equals(model)
           && (id != null ? id.equals(entry.getKey()) : session.equals(refusal.session))) {
         entries.remove();
+        // Only an explicit, matching HTTP resend proves this client can handle a fast decline.
+        ColdTurn timeout = refusal.timeout;
+        if (timeout != null && id != null && timeout.session.equals(session)
+            && timeout.session.equals(request.getHeader("x-dcl-session-id"))) {
+          if (backoffs.size() >= 256) { backoffs.pollFirstEntry(); }
+          backoffs.put(timeout, now + TimeUnit.SECONDS.toNanos(90));
+        }
         return refusal.hint.reason;
       }
     }

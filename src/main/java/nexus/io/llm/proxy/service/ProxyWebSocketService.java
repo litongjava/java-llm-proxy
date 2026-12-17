@@ -61,7 +61,7 @@ public class ProxyWebSocketService {
     sessions.put(channel, session);
     ChannelCloseHooks.add(channel, () -> close(channel));
     if (UpstreamLifecycle.disconnected(channel)) { close(channel); return; }
-    if (session.realtime) { session.submit(() -> session.start(Kv.create(), null, null)); }
+    if (session.realtime) { session.submit(() -> session.start(Kv.create(), null, null, 0)); }
   }
 
   public void text(ChannelContext channel, String text) {
@@ -92,7 +92,7 @@ public class ProxyWebSocketService {
             session.error(400, "invalid_request_error", "Invalid JSON body", null);
             return;
           }
-          session.start(input, original, utf8);
+          session.start(input, original, utf8, body == null ? 0 : body.length);
         } finally {
           if (stagger) {
             var packing = session.capture == null ? null : session.capture.packing;
@@ -210,7 +210,8 @@ public class ProxyWebSocketService {
     final int maxMessageSize = EnvUtils.getInt("server.websocket.max-message-size", 33554432);
     long preludeBytes;
     volatile WebSocketUpstream upstream;
-    volatile long lastActivity = System.nanoTime();
+    final long opened = System.nanoTime();
+    volatile long lastActivity = opened;
     volatile boolean closed;
     Provider provider;
     ProxySettings settings;
@@ -221,6 +222,7 @@ public class ProxyWebSocketService {
     String socketProxy;
     ResponsesWebSocketSupport.Endpoint endpoint;
     ScheduledFuture<?> firstEvent;
+    ResponsesWebSocketSupport.ColdTurn coldTurn;
     String requestedModel;
     Kv requestHeaders = Kv.create();
     Kv responseHeaders = Kv.create();
@@ -273,7 +275,7 @@ public class ProxyWebSocketService {
       });
     }
 
-    void start(Kv input, String original, byte[] utf8) throws Exception {
+    void start(Kv input, String original, byte[] utf8, int frameBytes) throws Exception {
       boolean create = "response.create".equals(input.getStr("type"));
       if (!realtime && "response.cancel".equals(input.getStr("type")) && record != null) {
         reject(499, "response_cancelled", "Response cancelled");
@@ -308,6 +310,7 @@ public class ProxyWebSocketService {
       if (!settings.sensitiveWords.isEmpty()) { ProxyService.checkBody(settings, JsonUtils.toJsonWithLongAsNumber(input)); }
       sessionId = ProxyService.session(request, input);
       issuerSession = ProxyService.issuerSession(request, sessionId);
+      boolean first = retry == null;
       retry = new CredentialRetryState();
       retry.tool = tool;
       refreshed = false;
@@ -324,6 +327,8 @@ public class ProxyWebSocketService {
         return;
       }
       if (create) { begin(input, original, utf8, previous != null); }
+      coldTurn = first && !realtime && previous == null && upstream == null
+          ? ResponsesWebSocketSupport.coldTurn(request, issuerSession, requestedModel, provider.id, selection.model(), frameBytes) : null;
       attempt();
     }
 
@@ -371,17 +376,22 @@ public class ProxyWebSocketService {
         record.model = model;
       }
       if (!realtime) {
+        if (refreshed || retry.next != null) { coldTurn = null; }
         if (route.executor() != null) { unsupported("http_executor", false); return; }
         if (!"responses".equals(provider.protocol)) { unsupported("non_responses", false); return; }
         if ("http".equals(provider.metadata.get("responses-transport"))) { unsupported("configured_http", false); return; }
         String cached = SUPPORT.unsupported(endpoint);
         if (cached != null && !record.incremental) { unsupported("cached_" + cached, false); return; }
+        if (coldTurn != null && SUPPORT.skipProbe(coldTurn)) { unsupported("session_first_event_timeout", false); return; }
       } else {
         ParameterValidator.require("responses".equals(provider.protocol) || "openai".equals(provider.protocol),
             "Realtime requires an OpenAI provider");
       }
       String[] payload = pending == null ? null : payload(model);
-      long deadline = System.nanoTime() + FIRST_EVENT_NANOS;
+      long now = System.nanoTime();
+      long deadline = now + FIRST_EVENT_NANOS;
+      // DCL's 5250 ms clock already includes its upload. Don't start a fresh five seconds after a large create.
+      if (coldTurn != null) { deadline -= Math.min(now - opened, TimeUnit.SECONDS.toNanos(1)); }
       if (upstream != null) {
         if (!realtime) { watchFirstEvent(deadline); }
         connected(new WebSocketUpstream.Handshake(101, responseHeaders, ""), payload);
@@ -702,8 +712,10 @@ public class ProxyWebSocketService {
       String id = record.id;
       LOG.info("Request {} client=websocket upstream={} fallback={} code={}", id,
           remember ? "websocket" : "none", reason, ResponsesWebSocketSupport.CODE);
-      if (remember) { SUPPORT.observed(endpoint, reason); }
-      SUPPORT.declined(request, requestedModel, issuerSession, id, reason);
+      // A slow full upload is not a capability failure for other sessions on the same endpoint.
+      var timeout = "first_event_timeout".equals(reason) ? coldTurn : null;
+      if (remember && timeout == null) { SUPPORT.observed(endpoint, reason); }
+      SUPPORT.declined(request, requestedModel, issuerSession, id, reason, timeout);
       detach();
       record = null;
       pending = null;

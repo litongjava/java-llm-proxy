@@ -103,8 +103,8 @@ declined turn is shaped like this (the ID is an opaque string):
    again with a full turn. The proxy keeps at most 256 endpoint/model hints:
    negative for 30 seconds or 3 seconds after recent success. A live incremental
    connection is not displaced by a negative hint from another session. Codex
-   accounts bypass these hints entirely: a failed turn cannot suppress the next
-   WebSocket attempt on the shared service.
+   accounts bypass these endpoint hints. The separate one-shot rule below
+   never affects other sessions on the shared service.
 
 Immediate reasons include `configured_http`, `non_responses`, `http_executor`,
 `upgrade_<status>` (e.g. 404, 405, 426 or 503), `connect_failed`,
@@ -114,6 +114,23 @@ not an unfamiliar JSON event type). An upstream JSON `error` with code
 result is prefixed `cached_`. The upgrade and
 first event share a five-second wait per attempt (`upgrade_timeout` or
 `first_event_timeout`); allow for this and network latency in client deadlines.
+
+For a new DCL socket's first full `response.create` (at least 2 MiB after
+decompression, matching `X-Dcl-Session-Id`, identified provider), the proxy
+counts up to one second of preparation since socket open against those five
+seconds. This leaves four to five seconds for the first upstream attempt.
+An eligible `first_event_timeout` is not cached against the entire endpoint.
+
+If the client resends over HTTP within 60 seconds with the matching fallback
+ID, owner, path, requested model and DCL session, the proxy can skip **one**
+more upstream probe for that combination, provider ID and resolved model.
+The next eligible large full turn on a new socket within 90 seconds gets
+`session_first_event_timeout` before any upstream connection. The client still
+owns the POST. This checks arrival of the resend, not its eventual success.
+The hint is in memory only (up to 256 entries); consuming it does not renew it.
+Cancellation, a best-effort match or an incremental turn cannot arm it. A slow
+but working upstream may miss the shorter deadline or be skipped once after
+recovery.
 
 **Never replay after any delivered event**, including `response.created`,
 text/reasoning deltas and tool calls. A later malformed event or disconnect
