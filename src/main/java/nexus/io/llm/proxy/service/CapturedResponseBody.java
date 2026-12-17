@@ -68,6 +68,7 @@ public class CapturedResponseBody extends ResponseBody {
   // A content-type peek is safe, but not a provider that already consumed a prefix.
   boolean claimStream() {
     if (finished || received != source.getBuffer().size()) return false;
+    capture.expectLength(original.contentLength());
     finished = true; // The forwarding loop now owns finalization, even for an unterminated last event.
     return true;
   }

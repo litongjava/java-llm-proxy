@@ -100,6 +100,20 @@ public class LogServiceTest {
     assertEquals(text, saved.getString("upstreamResponseBody"));
   }
 
+  @Test public void retentionFailureLeavesCommittedErrorAndLog() throws Exception {
+    try (var storage = new StorageService();
+        var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + root.resolve("proxy.db"));
+        var sql = db.createStatement()) {
+      sql.execute("CREATE TRIGGER fail BEFORE DELETE ON requests BEGIN SELECT RAISE(ABORT,'busy'); END");
+      record.timestamp = 1;
+      try { storage.record(record, 1, logs); fail(); } catch (IllegalStateException expected) {
+        assertEquals("Cannot prune usage", expected.getMessage());
+      }
+      assertEquals(429, storage.detail(record.id).status);
+      assertTrue(logs.error("error-123456.log").contains("429"));
+    }
+  }
+
   @Test public void unwritablePathDoesNotThrow() throws Exception {
     EnvUtils.set("proxy.logs-dir", temporary.newFile().toString());
     logs.recordError(record);

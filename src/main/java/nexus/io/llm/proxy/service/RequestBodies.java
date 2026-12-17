@@ -1,12 +1,14 @@
 package nexus.io.llm.proxy.service;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static nexus.io.llm.proxy.service.BodyCapture.CHUNKS;
 import java.io.*;
 import java.nio.CharBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.Semaphore;
 import java.util.zip.InflaterInputStream;
 import nexus.io.db.utils.JdbcZlibChunks;
 import nexus.io.llm.proxy.model.RequestRecord;
@@ -17,12 +19,13 @@ import nexus.io.tio.utils.hutool.FastByteArrayOutputStream;
 import nexus.io.tio.utils.json.JsonUtils;
 
 /** Large bodies are independent zlib streams. A row's fields name all identical copies in this request. */
-final class RequestBodies {
+final class RequestBodies implements AutoCloseable {
   // When the record already needs a chunk transaction, smaller requests also benefit from compression.
   private static final int CHUNK_MIN_CHARS = 64 * 1024;
   private static final int REQUEST_MIN_CHARS = 32 * 1024;
-  private static final ByteArrayPool CHUNKS = new ByteArrayPool(65536, 4);
+  private static final Semaphore STAGING = new Semaphore(2);
   private final Map<Object, String> streams = new LinkedHashMap<>();
+  private Map<String, Staged> staged;
 
   /** Called after queuing a WebSocket send. Leave retry input and media preview processing intact. */
   static void stage(RequestRecord record, String[] outgoing) {
@@ -80,28 +83,37 @@ final class RequestBodies {
   private static void compress(OutputStream chunks, Object value) throws IOException {
     byte[] buffer = CHUNKS.acquire();
     try (var out = JdbcZlibChunks.deflate(chunks, buffer)) {
-      if (value instanceof FileChannel file) {
-        Channels.newInputStream(file.position(0)).transferTo(out);
-      } else if (value instanceof byte[] bytes) {
-        out.write(bytes);
-      } else if (value instanceof FastByteArrayOutputStream memory) {
-        memory.writeTo(out);
-      } else if (value instanceof String[] parts) {
-        // A surrogate pair can span two separately queued parts.
-        try (var writer = new OutputStreamWriter(out, UTF_8)) {
-          for (String part : parts) writer.append(CharBuffer.wrap(part));
-        }
-      } else {
-        byte[] scratch = ByteArrayPool.BLOCKS.acquire();
-        try {
-          Utf8Utils.write((String) value, out, scratch);
-        } finally {
-          ByteArrayPool.BLOCKS.release(scratch);
-        }
-      }
+      write(value, out);
     } finally {
-      // pack copies each part; save executes its INSERT synchronously before returning.
       CHUNKS.release(buffer);
+    }
+  }
+
+  private static void write(Object value, OutputStream out) throws IOException {
+    if (value instanceof FileChannel file) {
+      var input = Channels.newInputStream(file.position(0));
+      byte[] block = CHUNKS.acquire();
+      try {
+        for (int n; (n = input.read(block)) != -1;) out.write(block, 0, n);
+      } finally {
+        CHUNKS.release(block);
+      }
+    } else if (value instanceof byte[] bytes) {
+      out.write(bytes);
+    } else if (value instanceof FastByteArrayOutputStream memory) {
+      memory.writeTo(out);
+    } else if (value instanceof String[] parts) {
+      // A surrogate pair can span two separately queued parts.
+      try (var writer = new OutputStreamWriter(out, UTF_8)) {
+        for (String part : parts) writer.append(CharBuffer.wrap(part));
+      }
+    } else {
+      byte[] scratch = ByteArrayPool.BLOCKS.acquire();
+      try {
+        Utf8Utils.write((String) value, out, scratch);
+      } finally {
+        ByteArrayPool.BLOCKS.release(scratch);
+      }
     }
   }
 
@@ -116,10 +128,12 @@ final class RequestBodies {
   RequestBodies(RequestRecord source, RequestRecord stored, RequestImageService images) {
     var responses = source.bufferedResponses();
     var delivered = responses.get("responseBody");
+    boolean identical = delivered != null && delivered.contentEquals(responses.get("upstreamResponseBody"));
     if (source.status >= 400) {
       // The error log still needs both versions, including a late cancellation.
-      responses.forEach((field, bytes) -> BodyCapture.assign(source, field, bytes.toString(UTF_8)));
-    } else if (delivered != null && delivered.contentEquals(responses.get("upstreamResponseBody"))) {
+      if (identical) source.responseBody = source.upstreamResponseBody = delivered.toString(UTF_8);
+      else responses.forEach((field, bytes) -> BodyCapture.assign(source, field, bytes.toString(UTF_8)));
+    } else if (identical) {
       add("responseBody,upstreamResponseBody", delivered);
     } else {
       responses.forEach(this::add);
@@ -141,6 +155,38 @@ final class RequestBodies {
     stored.requestBody = include("requestBody", source.requestBody, preview, threshold);
     stored.upstreamRequestBody = include("upstreamRequestBody", source.upstreamRequestBody,
         sameRequest ? preview : images.inlinePreview(source.upstreamRequestBody), threshold);
+  }
+
+  private static final class Staged {
+    final byte[] buffer = CHUNKS.acquire();
+    JdbcZlibChunks.Writer chunks;
+  }
+
+  // Bound both the input per record and the number of records waiting with compressed data.
+  // Spills and excess work still stream straight into SQLite, without waiting for a slot.
+  void prepare() throws IOException {
+    int remaining = BodyCapture.INLINE;
+    for (var entry : streams.entrySet()) {
+      Object value = entry.getKey();
+      long size = value instanceof FastByteArrayOutputStream memory ? memory.size()
+          : value instanceof String text ? 3L * text.length() : Long.MAX_VALUE;
+      if (size > remaining) continue;
+      if (staged == null) {
+        if (!STAGING.tryAcquire()) return;
+        staged = new HashMap<>();
+      }
+      Staged data = new Staged();
+      staged.put(entry.getValue(), data);
+      data.chunks = JdbcZlibChunks.stage(data.buffer, out -> write(value, out));
+      remaining -= size;
+    }
+  }
+
+  @Override public void close() {
+    if (staged == null) return;
+    staged.values().forEach(data -> CHUNKS.release(data.buffer));
+    staged = null;
+    STAGING.release();
   }
 
   // HTTP captures can spill independently. Compare before opening the write transaction;
@@ -200,11 +246,14 @@ final class RequestBodies {
       for (var entry : streams.entrySet()) {
         insert.setString(2, entry.getValue());
         OutputStream chunks = JdbcZlibChunks.inserts(insert, 3, 4, 5);
-        if (entry.getKey() instanceof byte[][] packed) {
+        Staged data = staged == null ? null : staged.get(entry.getValue());
+        if (data != null) {
+          data.chunks.writeTo(chunks);
+        } else if (entry.getKey() instanceof byte[][] packed) {
           for (byte[] chunk : packed) chunks.write(chunk);
-          continue;
+        } else {
+          compress(chunks, entry.getKey());
         }
-        compress(chunks, entry.getKey());
       }
     }
   }

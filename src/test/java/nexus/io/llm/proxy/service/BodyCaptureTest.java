@@ -58,6 +58,34 @@ public class BodyCaptureTest {
     }
   }
 
+  @Test public void concurrentChunkedRecordsKeepStagedAndStreamedBodiesSeparate() throws Exception {
+    byte[] bytes = new byte[140000];
+    new java.util.Random(91).nextBytes(bytes);
+    String body = java.util.Base64.getEncoder().encodeToString(bytes);
+    try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      var writes = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+      for (int i = 0; i < 8; i++) {
+        var item = new RequestRecord();
+        item.id = "chunks-" + i;
+        item.transport = i % 2 == 0 ? "websocket" : "http";
+        item.timestamp = System.currentTimeMillis();
+        item.responseBody = item.upstreamResponseBody = item.id + body;
+        item.requestBody = text + item.id;
+        item.upstreamRequestBody = body + item.id;
+        writes.add(pool.submit(() -> storage.record(item, 1, null)));
+      }
+      for (var write : writes) write.get(20, java.util.concurrent.TimeUnit.SECONDS);
+    }
+    for (int i = 0; i < 8; i++) {
+      String id = "chunks-" + i;
+      var saved = storage.detail(id);
+      assertEquals(id + body, saved.responseBody);
+      assertEquals(saved.responseBody, saved.upstreamResponseBody);
+      assertEquals(text + id, saved.requestBody);
+      assertEquals(body + id, saved.upstreamRequestBody);
+    }
+  }
+
   private void capture(String field, String value, int step) {
     byte[] bytes = value.getBytes(UTF_8);
     try (var capture = new BodyCapture(BodyCapture.INLINE)) {
@@ -127,6 +155,25 @@ public class BodyCaptureTest {
     RequestRecord loaded = storage.detail(record.id);
     assertEquals(text + "1", loaded.upstreamResponseBody);
     assertEquals(text + "2", loaded.responseBody);
+  }
+
+  @Test public void spillFlushesPartialBlocksBeforeForkAndKeepsAppending() throws Exception {
+    String prefix = "a".repeat(65535) + "🙂";
+    try (var capture = new BodyCapture(32)) {
+      capture.write("a".repeat(32).getBytes(UTF_8));
+      capture.writeFrame((prefix.substring(32) + "ahead").getBytes(UTF_8));
+      try (var copy = capture.fork(prefix.getBytes(UTF_8).length)) {
+        capture.write('!');
+        copy.write('?');
+        capture.finish(record, "upstreamResponseBody");
+        copy.finish(record, "responseBody");
+      }
+    }
+    storage.record(record);
+    assertFalse(record.responseTruncated);
+    var saved = storage.detail(record.id);
+    assertEquals(prefix + "ahead!", saved.upstreamResponseBody);
+    assertEquals(prefix + "?", saved.responseBody);
   }
 
   @Test public void separateSpillFilesShareChunksOnlyForByteIdenticalResponses() throws Exception {
@@ -266,11 +313,26 @@ public class BodyCaptureTest {
   @Test public void lateCancellationRetainsTextForErrorLog() {
     capture("upstreamResponseBody", text, 8192);
     record.status = 499;
-    capture("responseBody", text, 8192);
+    capture("responseBody", text, 4096);
     storage.record(record);
     assertEquals(text, record.upstreamResponseBody);
-    assertEquals(text, record.responseBody);
+    assertSame(record.upstreamResponseBody, record.responseBody);
     assertEquals(text, storage.detail(record.id).responseBody);
+  }
+
+  @Test public void lateCancellationPreservesSameLengthRewritesInErrorAndStorage() throws Exception {
+    capture("upstreamResponseBody", text + "a", 8192);
+    capture("responseBody", text + "b", 8192);
+    record.status = 499;
+    storage.record(record);
+    var error = new StringWriter();
+    RequestBodies.writeError(record, error);
+    var logged = JSON.parseObject(error.toString());
+    var saved = storage.detail(record.id);
+    assertEquals(text + "a", logged.getString("upstreamResponseBody"));
+    assertEquals(text + "b", logged.getString("responseBody"));
+    assertEquals(text + "a", saved.upstreamResponseBody);
+    assertEquals(text + "b", saved.responseBody);
   }
 
   @Test public void smallOrUnpairedStreamRemainsReadable() {

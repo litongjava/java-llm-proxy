@@ -290,6 +290,20 @@ public class ProxyAllocationTest extends TestCase {
     }
   }
 
+  public void testKnownLargeStreamSpillsEarlyButStoresOnlyActualBytesOnDisconnect() throws Exception {
+    String first = "data: " + "a".repeat(70000) + "\n\n";
+    String wire = first + "data: " + "b".repeat(BodyCapture.INLINE) + "\n\n";
+    RequestRecord record = streamCapture(wire, BodyCapture.INLINE, true, false);
+    try {
+      assertEquals(499, record.status);
+      assertNotNull(record.captures().get("upstreamResponseBody"));
+      String received = fileText(record, "upstreamResponseBody");
+      assertTrue(received.length() > first.length() && received.length() < wire.length());
+      assertTrue(wire.startsWith(received));
+      assertEquals(first, fileText(record, "responseBody"));
+    } finally { record.captures().values().forEach(BodyCapture::close); }
+  }
+
   public void testConsumedUpstreamPrefixPreventsSharing() throws Exception {
     RequestRecord record = new RequestRecord();
     String wire = "data: earlier\n\ndata: later\n\n";

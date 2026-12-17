@@ -256,7 +256,9 @@ public class StorageService implements AutoCloseable {
     summary.requestHeaders = null;
     summary.upstreamRequestHeaders = null;
     summary.responseHeaders = null;
-    try {
+    try (bodies) {
+      // Parallel WebSocket turns can overlap compression. Keep HTTP/SSE on direct writes.
+      if ("websocket".equals(record.transport)) bodies.prepare();
       Object[] values = { record.id, record.timestamp, record.model, record.provider, record.apiKeyName, record.source,
           record.status, record.durationMs, record.inputTokens, record.outputTokens, record.cachedTokens,
           record.reasoningTokens, record.cacheCreationTokens, record.cost, JsonUtils.toJson(summary), body,
@@ -272,10 +274,14 @@ public class StorageService implements AutoCloseable {
             connection.setAutoCommit(true);
           }
         }
+        // The insert is committed. Avoid queuing behind another writer just to prune.
+        if (errors == null && retentionDays != null) prune(connection, retentionDays);
       });
-      // Keep error file I/O outside the writer lock and purge only after the record commits.
-      if (errors != null) errors.recordError(record);
-      if (retentionDays != null) recordWriter.execute(connection -> prune(connection, retentionDays));
+      if (errors != null) {
+        // Preserve the error log even if retention fails, without holding the writer lock for file I/O.
+        errors.recordError(record);
+        if (retentionDays != null) recordWriter.execute(connection -> prune(connection, retentionDays));
+      }
     } catch (IllegalStateException e) {
       throw e;
     } catch (Exception e) {
