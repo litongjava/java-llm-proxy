@@ -35,6 +35,20 @@ public class BodyCaptureTest {
     if (storage != null) storage.close();
   }
 
+  @Test public void writerRecyclesWalDuringSmallIndependentCommits() throws Exception {
+    var wal = folder.getRoot().toPath().resolve("proxy.db-wal");
+    for (int i = 0; i < 120; i++) {
+      record.id = "wal-" + i;
+      record.requestBody = "a".repeat(16000) + i;
+      storage.record(record);
+    }
+    // No long-lived reader: the writer can reuse the WAL before the default 1000-page checkpoint.
+    assertTrue(java.nio.file.Files.size(wal) < 900L * 4096);
+    assertEquals(120, storage.queuedUsage(120).size());
+    assertEquals("a".repeat(16000) + 0, storage.detail("wal-0").requestBody);
+    assertEquals(record.requestBody, storage.detail(record.id).requestBody);
+  }
+
   @Test public void parallelRecordsAreReadableBeforeAndAfterWriterShutdown() throws Exception {
     try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
       var writes = new java.util.ArrayList<java.util.concurrent.Future<?>>();

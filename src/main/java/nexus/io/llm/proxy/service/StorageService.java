@@ -34,7 +34,7 @@ import nexus.io.tio.utils.json.JsonUtils;
 public class StorageService implements AutoCloseable {
   private final String url;
   private final Properties connectionOptions = new Properties();
-  private final JdbcSingleWriter recordWriter = new JdbcSingleWriter(this::connection);
+  private final JdbcSingleWriter recordWriter = new JdbcSingleWriter(this::recordConnection);
   private final RequestImageService requestImages;
   private final boolean utf8Database;
 
@@ -114,6 +114,18 @@ public class StorageService implements AutoCloseable {
 
   private Connection connection() throws Exception {
     return DriverManager.getConnection(url, connectionOptions);
+  }
+
+  private Connection recordConnection() throws Exception {
+    Connection writer = connection();
+    try (Statement statement = writer.createStatement()) {
+      // Limit checkpoint work without making small writes checkpoint too often (3 MiB at 4 KiB/page).
+      statement.execute("PRAGMA wal_autocheckpoint=768");
+      return writer;
+    } catch (SQLException e) {
+      writer.close();
+      throw e;
+    }
   }
 
   @Override public void close() {
