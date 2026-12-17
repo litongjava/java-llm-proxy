@@ -319,23 +319,37 @@ final class RequestBodies implements AutoCloseable {
     }
     Writer out = stream.get();
     Writer escaped = new FilterWriter(out) {
+      private char[] block;
+
       @Override public void write(char[] chars, int start, int length) throws IOException {
         int end = start + length;
-        for (int i = start; i < end; i++) {
-          char c = chars[i];
-          if (c != '"' && c != '\\' && c >= 32) continue;
-          out.write(chars, start, i - start);
-          if (c < 32) {
-            out.write("\\u00");
-            out.write(Character.forDigit(c >> 4, 16));
-            out.write(Character.forDigit(c & 15, 16));
-          } else {
-            out.write('\\');
-            out.write(c);
+        int i = start;
+        while (i < end && chars[i] >= 32 && chars[i] != '"' && chars[i] != '\\') i++;
+        if (i > start) out.write(chars, start, i - start);
+        if (i == end) return;
+
+        // Batch the escaped tail. One control character expands to at most six characters.
+        if (block == null) block = new char[2048];
+        int used = 0;
+        for (; i < end; i++) {
+          if (used > block.length - 6) {
+            out.write(block, 0, used);
+            used = 0;
           }
-          start = i + 1;
+          char c = chars[i];
+          if (c < 32) {
+            block[used++] = '\\';
+            block[used++] = 'u';
+            block[used++] = '0';
+            block[used++] = '0';
+            block[used++] = Character.forDigit(c >> 4, 16);
+            block[used++] = Character.forDigit(c & 15, 16);
+          } else {
+            if (c == '"' || c == '\\') block[used++] = '\\';
+            block[used++] = c;
+          }
         }
-        out.write(chars, start, end - start);
+        out.write(block, 0, used);
       }
     };
     int cursor = 0;

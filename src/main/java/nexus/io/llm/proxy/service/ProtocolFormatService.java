@@ -83,8 +83,10 @@ public class ProtocolFormatService {
   Kv usageFrame(RequestRecord record, byte[] frame, int from, int size) {
     Kv event = SseFrameReader.data(frame, from, size, (bytes, offset, length) -> {
       if (length == 0 || Arrays.equals(bytes, offset, offset + length, DONE, 0, DONE.length)) return null;
-      try { return asObject(EventEnvelope.read(bytes, offset, length)); }
-      catch (RuntimeException ignored) { return Kv.create(); }
+      try {
+        Object parsed = EventEnvelope.read(bytes, offset, length);
+        return parsed instanceof Kv kv ? kv : asObject(parsed);
+      } catch (RuntimeException ignored) { return Kv.create(); }
     });
     if (event == null) {
       // A few providers return a bare JSON object with an SSE content type.

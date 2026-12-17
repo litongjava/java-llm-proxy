@@ -11,6 +11,22 @@ public class EventEnvelopeTest {
   private static final String LARGE = "ab+/".repeat(32768);
   private final ProtocolFormatService format = new ProtocolFormatService();
 
+  @Test public void slicedFlatDeltaUsesOneMapAndNestedEventsKeepTheirJsonTypes() {
+    String delta = "{\"type\":\"response.output_text.delta\",\"sequence_number\":17,\"delta\":\"中🙂\\n\"}";
+    byte[] wire = ("{prefix" + delta + "{suffix").getBytes(UTF_8);
+    Object parsed = EventEnvelope.read(wire, 7, wire.length - 14);
+    assertTrue(parsed instanceof Kv);
+    assertEquals(JSON.parse(delta), parsed);
+    for (String text : new String[]{"{\"type\":\"test\",\"message\":{\"model\":\"abc\"}}",
+        "{\"a\":1,\"b\":{\"$ref\":\"$.a\"}}", "{1:2}", "{\"delta\":null}", "{\"delta\":\"{\"}"}) {
+      byte[] bytes = text.getBytes(UTF_8);
+      Object original = JSON.parse(bytes, 0, bytes.length, UTF_8, com.alibaba.fastjson2.JSONFactory.createReadContext());
+      Object actual = EventEnvelope.read(bytes, 0, bytes.length);
+      assertEquals(original, actual);
+      if (text.contains("message")) assertTrue(ProxyJson.object(actual).get("message") instanceof com.alibaba.fastjson2.JSONObject);
+    }
+  }
+
   @Test public void slicedSseKeepsUsageAndIssuerWithoutMaterializingOutput() {
     String body = "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":["
         + "{\"type\":\"reasoning\",\"id\":\"rs1\",\"encrypted_content\":\"" + LARGE + "\"}],"
@@ -51,14 +67,44 @@ public class EventEnvelopeTest {
     }
   }
 
-  @Test public void nonPayloadsErrorsEscapesAndAmbiguousInputsUseTheOriginalParser() {
+  @Test public void largeUnicodeAndEscapedOutputUsesOnlyABoundedObserverView() {
+    String prefix = "{\"type\":\"response.output_text.delta\",\"delta\":\"";
+    for (String value : new String[]{"中🙂".repeat(20000), "a\\n\\\"b\\\\\\u4e2d".repeat(8000),
+        "x".repeat(8191 - prefix.length()) + "\\\"中🙂" + LARGE}) {
+      String body = prefix + value + "\",\"model\":\"actual\"}";
+      byte[] wire = body.getBytes(UTF_8);
+      Kv ws = ProxyJson.object(EventEnvelope.read(wire));
+      Kv sse = format.usageFrame(new RequestRecord(), ("data: " + body + "\n\n").getBytes(UTF_8));
+      assertEquals(ws, sse);
+      assertEquals("actual", ws.getStr("model"));
+      assertTrue("~".equals(ws.getStr("delta")));
+      assertArrayEquals(body.getBytes(UTF_8), wire);
+    }
+  }
+
+  @Test public void invalidEscapesAndUtf8NeverBecomeValidMarkers() {
+    String prefix = "{\"type\":\"response.output_text.delta\",\"delta\":\"" + LARGE;
+    for (byte b : new byte[]{'q', 'u', (byte) 0x80, (byte) 0xc2, (byte) 0xf0}) {
+      byte[] bytes = (prefix + "\\x12yz\"}").getBytes(UTF_8);
+      bytes[prefix.length() + (b < 0 ? 0 : 1)] = b;
+      Object original;
+      try { original = JSON.parse(bytes); }
+      catch (com.alibaba.fastjson2.JSONException invalid) {
+        try { EventEnvelope.read(bytes); fail(); } catch (com.alibaba.fastjson2.JSONException expected) { }
+        continue;
+      }
+      assertEquals(original, EventEnvelope.read(bytes));
+    }
+  }
+
+  @Test public void nonPayloadsErrorsAndAmbiguousInputsUseTheOriginalParser() {
     for (String body : new String[]{"{\"type\":\"error\",\"delta\":\"%s\",\"error\":{\"message\":\"bad\"}}",
         "{\"type\":\"response.failed\",\"response\":{\"metadata\":{\"x\":\"%s\"}}}",
         "{\"type\":\"response.completed\",\"response\":{\"id\":\"%s\",\"metadata\":{\"x\":\"~\"}}}",
         "{\"type\":\"response.completed\",\"response\":{\"model\":\"%s\"}}",
         "{\"type\":\"response.output_text.delta\",\"delta\":\"%s\",\"delta\":\"later\"}",
-        "{\"type\":\"response.output_text.delta\",\"delta\":\"中🙂%s\"}",
-        "{\"type\":\"response.output_text.delta\",\"delta\":\"%s\\n\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"中🙂%s\",\"id\":\"\\u007e\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"%s\\n\",\"id\":\"中\"}",
         "{\"type\":\"response.output_text.delta\",\"delta\":\"%s\",\"alias\":{\"$ref\":\"$.delta\"}}",
         "{\"type\":\"response.output_text.delta\",\"delta\":\"%s\",\"other\":\"%s\"}"}) {
       byte[] wire = body.formatted(LARGE, LARGE).getBytes(UTF_8);

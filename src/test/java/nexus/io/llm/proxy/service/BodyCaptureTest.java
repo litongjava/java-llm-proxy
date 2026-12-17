@@ -120,6 +120,26 @@ public class BodyCaptureTest {
     assertEquals(text, detail.getString("upstreamResponseBody"));
   }
 
+  @Test public void detailBatchesDenseJsonEscapesWithoutChangingEitherBody() throws Exception {
+    StringBuilder controls = new StringBuilder();
+    for (char c = 0; c < 32; c++) controls.append(c);
+    String body = "x".repeat(8191) + ("🙂中\"\\" + controls).repeat(3000);
+    record.responseBody = record.upstreamResponseBody = body;
+    storage.record(record);
+    var json = new StringWriter() {
+      int writes;
+      @Override public void write(int c) { writes++; super.write(c); }
+      @Override public void write(char[] chars, int off, int len) { writes++; super.write(chars, off, len); }
+      @Override public void write(String s, int off, int len) { writes++; super.write(s, off, len); }
+    };
+    storage.detail(record.id, () -> json);
+    var detail = JSON.parseObject(json.toString()).getJSONObject("data");
+    assertEquals(body, detail.getString("responseBody"));
+    assertEquals(body, detail.getString("upstreamResponseBody"));
+    assertTrue(json.toString().contains("\\u000a\\u000b"));
+    assertTrue("writes=" + json.writes, json.writes < 2000);
+  }
+
   @Test public void recycledReadsAndSharedFramesKeepIndependentLifetimes() {
     String first = "a".repeat(8192);
     String frame = "中🙂".repeat(10000);
