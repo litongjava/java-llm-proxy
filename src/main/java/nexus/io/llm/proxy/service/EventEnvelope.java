@@ -17,9 +17,12 @@ final class EventEnvelope {
 
   private EventEnvelope() { }
 
-  static Object read(byte[] data) {
-    Object view = project(data, 0, data.length);
-    return view != null ? view : JSON.parse(data);
+  static Kv read(byte[] data) {
+    Object parsed = read(data, 0, data.length);
+    if (!(parsed instanceof Kv event)) return ProxyJson.object(parsed);
+    // WebSocket observers historically stringify keys in parser order, including numeric keys.
+    for (Object key : event.keySet()) if (!(key instanceof String)) return ProxyJson.object(JSON.parse(data));
+    return event;
   }
 
   static Object read(byte[] data, int offset, int length) {

@@ -8,7 +8,7 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.sql.*;
 import java.util.*;
-import java.util.concurrent.Semaphore;
+import java.util.concurrent.*;
 import java.util.zip.InflaterInputStream;
 import nexus.io.db.utils.JdbcZlibChunks;
 import nexus.io.llm.proxy.model.RequestRecord;
@@ -24,7 +24,11 @@ final class RequestBodies implements AutoCloseable {
   private static final int CHUNK_MIN_CHARS = 64 * 1024;
   private static final int REQUEST_MIN_CHARS = 32 * 1024;
   private static final Semaphore STAGING = new Semaphore(2);
-  private final Map<Object, String> streams = new LinkedHashMap<>();
+  // Deflate is CPU-bound. Keep it off the socket carriers, without queueing work when busy.
+  private static final Executor PACKERS = new ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS,
+      new SynchronousQueue<>(), Thread.ofPlatform().daemon().inheritInheritableThreadLocals(false)
+          .name("body-pack-", 0).factory(), new ThreadPoolExecutor.CallerRunsPolicy());
+  private final LinkedHashMap<Object, String> streams = new LinkedHashMap<>();
   private Map<String, Staged> staged;
 
   /** Pack a prepared WebSocket request without changing retry input or media previews. */
@@ -179,32 +183,53 @@ final class RequestBodies implements AutoCloseable {
 
   private static final class Staged {
     final byte[] buffer = CHUNKS.acquire();
-    JdbcZlibChunks.Writer chunks;
+    CompletableFuture<JdbcZlibChunks.Writer> chunks;
+
+    void prepare(Object value, boolean parallel) {
+      chunks = CompletableFuture.supplyAsync(() -> {
+        try { return JdbcZlibChunks.stage(buffer, out -> write(value, out)); }
+        catch (IOException e) { throw new UncheckedIOException(e); }
+      }, parallel ? PACKERS : Runnable::run);
+    }
   }
 
-  // Bound both the input per record and the number of records waiting with compressed data.
-  // Spills and excess work still stream straight into SQLite, without waiting for a slot.
-  void prepare() throws IOException {
-    int remaining = BodyCapture.INLINE;
-    for (var entry : streams.entrySet()) {
+  private static boolean fits(Object value, boolean websocket) {
+    if (value instanceof String text) {
+      return text.length() <= BodyCapture.INLINE / 3
+          || (text.length() <= BodyCapture.INLINE && Utf8Utils.length(text) <= BodyCapture.INLINE);
+    }
+    return websocket && value instanceof FastByteArrayOutputStream memory && memory.size() <= BodyCapture.INLINE;
+  }
+
+  // At most two records, four streams each, INLINE bytes per stream. Files always stream directly.
+  void prepare(boolean websocket) {
+    if (streams.isEmpty()) return;
+    Object first = streams.sequencedKeySet().getFirst();
+    boolean overlap = streams.size() > 1 && (first instanceof FastByteArrayOutputStream || first instanceof FileChannel);
+    if (!websocket && !overlap) return;
+    // Requests were added last. Start them first, while the caller compresses the response.
+    for (var entry : streams.reversed().entrySet()) {
       Object value = entry.getKey();
-      long size = value instanceof FastByteArrayOutputStream memory ? memory.size()
-          : value instanceof String text ? 3L * text.length() : Long.MAX_VALUE;
-      if (size > remaining) continue;
+      if (!fits(value, websocket)) continue;
       if (staged == null) {
         if (!STAGING.tryAcquire()) return;
         staged = new HashMap<>();
       }
       Staged data = new Staged();
       staged.put(entry.getValue(), data);
-      data.chunks = JdbcZlibChunks.stage(data.buffer, out -> write(value, out));
-      remaining -= size;
+      data.prepare(value, overlap && value instanceof String);
     }
+    // WebSocket turns finish staging before taking the writer lock. HTTP streams the response directly.
+    if (websocket && staged != null) staged.values().forEach(data -> data.chunks.join());
   }
 
   @Override public void close() {
     if (staged == null) return;
-    staged.values().forEach(data -> CHUNKS.release(data.buffer));
+    for (Staged data : staged.values()) {
+      // An early SQL failure may have skipped save(). Wait before returning the borrowed tail.
+      if (data.chunks != null && !data.chunks.isDone()) data.chunks.exceptionally(error -> null).join();
+      CHUNKS.release(data.buffer);
+    }
     staged = null;
     STAGING.release();
   }
@@ -268,7 +293,7 @@ final class RequestBodies implements AutoCloseable {
         OutputStream chunks = JdbcZlibChunks.inserts(insert, 3, 4, 5);
         Staged data = staged == null ? null : staged.get(entry.getValue());
         if (data != null) {
-          data.chunks.writeTo(chunks);
+          data.chunks.join().writeTo(chunks);
         } else if (entry.getKey() instanceof byte[][] packed) {
           for (byte[] chunk : packed) chunks.write(chunk);
         } else {

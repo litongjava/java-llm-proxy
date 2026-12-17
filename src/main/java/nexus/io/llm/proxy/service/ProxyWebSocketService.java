@@ -534,7 +534,7 @@ public class ProxyWebSocketService {
           } else {
             Kv event;
             if (data.length == 0) { protocolError(); return; }
-            try { event = ProxyJson.object(EventEnvelope.read(data)); }
+            try { event = EventEnvelope.read(data); }
             catch (RuntimeException invalid) { protocolError(); return; }
             // Inspect gateway error envelopes without reserializing the client's frame.
             String type = !event.containsKey("type") && event.get("error") != null ? "error" : ProxyJson.text(event, "type", "");
@@ -566,7 +566,7 @@ public class ProxyWebSocketService {
       while (!prelude.isEmpty()) {
         Prelude held = prelude.removeFirst();
         // Retain only wire bytes while undecided; never charge a prelude that was discarded on retry.
-        track(held.type(), ProxyJson.object(EventEnvelope.read(held.data())), held.data(), held.data());
+        track(held.type(), EventEnvelope.read(held.data()), held.data(), held.data());
         if (!relay(new WebSocketResponse(held.data()))) { return false; }
       }
       preludeBytes = 0;

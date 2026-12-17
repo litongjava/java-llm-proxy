@@ -103,9 +103,17 @@ public class BodyCaptureTest {
         item.id = "chunks-" + i;
         item.transport = i % 2 == 0 ? "websocket" : "http";
         item.timestamp = System.currentTimeMillis();
-        item.responseBody = item.upstreamResponseBody = item.id + body;
+        if (i < 2) {
+          item.responseBody = item.upstreamResponseBody = item.id + body;
+        } else {
+          item.stream = true;
+          try (var capture = new BodyCapture(i < 6 ? BodyCapture.INLINE : 8192)) {
+            capture.write((item.id + body).getBytes(UTF_8));
+            capture.finish(item, "responseBody", "upstreamResponseBody");
+          }
+        }
         item.requestBody = text + item.id;
-        item.upstreamRequestBody = body + item.id;
+        item.upstreamRequestBody = body.repeat(3) + item.id;
         writes.add(pool.submit(() -> storage.record(item, 1, null)));
       }
       for (var write : writes) write.get(20, java.util.concurrent.TimeUnit.SECONDS);
@@ -116,7 +124,7 @@ public class BodyCaptureTest {
       assertEquals(id + body, saved.responseBody);
       assertEquals(saved.responseBody, saved.upstreamResponseBody);
       assertEquals(text + id, saved.requestBody);
-      assertEquals(body + id, saved.upstreamRequestBody);
+      assertEquals(body.repeat(3) + id, saved.upstreamRequestBody);
     }
   }
 
@@ -425,6 +433,8 @@ public class BodyCaptureTest {
 
   @Test public void rolledBackSharedCaptureCanBeSavedAgain() throws Exception {
     String value = "中".repeat(22000);
+    record.requestBody = "a".repeat(BodyCapture.INLINE);
+    record.upstreamRequestBody = "中".repeat(BodyCapture.INLINE / 3 + 1);
     try (var capture = new BodyCapture(BodyCapture.INLINE)) {
       capture.write(value.getBytes(UTF_8));
       capture.finish(record, "responseBody", "upstreamResponseBody");
@@ -440,6 +450,8 @@ public class BodyCaptureTest {
     RequestRecord saved = storage.detail(record.id);
     assertEquals(value, saved.responseBody);
     assertSame(saved.responseBody, saved.upstreamResponseBody);
+    assertEquals(record.requestBody, saved.requestBody);
+    assertEquals(record.upstreamRequestBody, saved.upstreamRequestBody);
   }
 
   @Test public void retentionRemovesOldChunksAndQueueEntriesAfterCommit() throws Exception {

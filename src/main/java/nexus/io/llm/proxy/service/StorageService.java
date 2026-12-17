@@ -269,8 +269,7 @@ public class StorageService implements AutoCloseable {
     summary.upstreamRequestHeaders = null;
     summary.responseHeaders = null;
     try (bodies) {
-      // Parallel WebSocket turns can overlap compression. Keep HTTP/SSE on direct writes.
-      if ("websocket".equals(record.transport)) bodies.prepare();
+      bodies.prepare("websocket".equals(record.transport));
       Object[] values = { record.id, record.timestamp, record.model, record.provider, record.apiKeyName, record.source,
           record.status, record.durationMs, record.inputTokens, record.outputTokens, record.cachedTokens,
           record.reasoningTokens, record.cacheCreationTokens, record.cost, JsonUtils.toJson(summary), body,

@@ -11,6 +11,18 @@ public class EventEnvelopeTest {
   private static final String LARGE = "ab+/".repeat(32768);
   private final ProtocolFormatService format = new ProtocolFormatService();
 
+  @Test public void websocketReadsFlatEventsIntoKvAndPreservesKeyCoercion() {
+    for (String value : new String[]{"{\"type\":\"response.output_text.delta\",\"delta\":\"中🙂\\n\",\"sequence_number\":7}",
+        "{1:2,\"1\":3}", "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"bad\"}}}",
+        "{\"delta\":null}", "[1,2]", "null"}) {
+      byte[] bytes = value.getBytes(UTF_8);
+      Object actual = EventEnvelope.read(bytes);
+      assertTrue(actual instanceof Kv);
+      assertEquals(ProxyJson.object(JSON.parse(bytes)), actual);
+      assertArrayEquals(value.getBytes(UTF_8), bytes);
+    }
+  }
+
   @Test public void slicedFlatDeltaUsesOneMapAndNestedEventsKeepTheirJsonTypes() {
     String delta = "{\"type\":\"response.output_text.delta\",\"sequence_number\":17,\"delta\":\"中🙂\\n\"}";
     byte[] wire = ("{prefix" + delta + "{suffix").getBytes(UTF_8);
@@ -49,7 +61,7 @@ public class EventEnvelopeTest {
   @Test public void websocketAndSsePreserveNonEmptyDeltasAndRawBytes() {
     String body = "{\"type\":\"response.output_text.delta\",\"delta\":\"" + LARGE + "\"}";
     byte[] wire = body.getBytes(UTF_8);
-    Kv ws = ProxyJson.object(EventEnvelope.read(wire));
+    Kv ws = EventEnvelope.read(wire);
     Kv sse = format.usageFrame(new RequestRecord(), ("data: " + body + "\n\n").getBytes(UTF_8));
     assertEquals(ws, sse);
     assertTrue(StreamOutputService.hasOutput(sse));
@@ -61,7 +73,7 @@ public class EventEnvelopeTest {
     for (String field : new String[]{"\"metadata\":{\"notes\":\"%s\"}", "\"output\":[{\"result\":\"%s\"}]",
         "\"output\":[{\"content\":[{\"text\":\"%s\"}]}]", "\"output\":[{\"arguments\":\"%s\"}]"}) {
       String body = "{\"type\":\"response.completed\",\"response\":{" + field.formatted(LARGE) + ",\"id\":\"r\"}}";
-      Kv event = ProxyJson.object(EventEnvelope.read(body.getBytes(UTF_8)));
+      Kv event = EventEnvelope.read(body.getBytes(UTF_8));
       assertEquals("r", ProxyJson.object(event.get("response")).getStr("id"));
       assertTrue(JSON.toJSONString(event).length() < 256);
     }
@@ -73,7 +85,7 @@ public class EventEnvelopeTest {
         "x".repeat(8191 - prefix.length()) + "\\\"中🙂" + LARGE}) {
       String body = prefix + value + "\",\"model\":\"actual\"}";
       byte[] wire = body.getBytes(UTF_8);
-      Kv ws = ProxyJson.object(EventEnvelope.read(wire));
+      Kv ws = EventEnvelope.read(wire);
       Kv sse = format.usageFrame(new RequestRecord(), ("data: " + body + "\n\n").getBytes(UTF_8));
       assertEquals(ws, sse);
       assertEquals("actual", ws.getStr("model"));
@@ -122,7 +134,7 @@ public class EventEnvelopeTest {
     String prefix = "{\"type\":\"response.output_text.delta\",\"delta\": \"";
     for (int size : new int[]{65535, 65536, 65537}) {
       String body = prefix + "x".repeat(size - prefix.length() - 2) + "\"}";
-      Kv event = ProxyJson.object(EventEnvelope.read(body.getBytes(UTF_8)));
+      Kv event = EventEnvelope.read(body.getBytes(UTF_8));
       assertEquals(size >= 65536, event.getStr("delta").length() < 32);
     }
     for (String body : new String[]{prefix + LARGE + "\",\"extra\":\"" + "x".repeat(8192) + "\"}",
