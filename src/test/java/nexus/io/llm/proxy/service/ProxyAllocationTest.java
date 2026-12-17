@@ -236,6 +236,35 @@ public class ProxyAllocationTest extends TestCase {
     }
   }
 
+  public void testDirectSseSendsFirstOutputAloneAndMetersBufferedEventsBeforeDisconnect() throws Exception {
+    String first = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"中🙂\"}\n\n";
+    String ready = "data: {\"model\":\"actual\"}\r\n\r\n: ping\n\ndata: {\"usage\":{\"output_tokens\":12}}\n\n";
+    String wire = first + ready + "data: never sent";
+    RequestRecord record = new RequestRecord();
+    record.status = 200;
+    java.util.ArrayList<String> sends = new java.util.ArrayList<>();
+    ProxyService proxy = new ProxyService() {
+      @Override boolean sendStreamHeaders(ChannelContext downstream, HttpResponse response) { return true; }
+      @Override boolean sendStreamFrame(ChannelContext downstream, SseFrameReader.Chunk chunk) {
+        sends.add(new String(chunk.wire(), chunk.offset(), chunk.length(), StandardCharsets.UTF_8));
+        return sends.size() == 1;
+      }
+      @Override void closeStream(ChannelContext downstream) { }
+      @Override void finish(RequestRecord saved, Provider provider, ProxySettings settings) { }
+    };
+    var body = new CapturedResponseBody(ResponseBody.create(wire, MediaType.get("text/event-stream")), record, 4096);
+    var upstream = new Response.Builder().request(new Request.Builder().url("http://localhost/test").build())
+        .protocol(Protocol.HTTP_1_1).code(200).message("OK").body(body).build();
+    proxy.stream(null, null, new HttpResponse(), upstream, record, new Provider(), new ProxySettings(), 4096, null,
+        hooks.streamHooks(), new ProxyService.ResponseStream(body.byteStream(), false, "session", "issuer"));
+    assertEquals(List.of(first, ready), sends);
+    assertEquals(499, record.status);
+    assertEquals("actual", record.responseModel);
+    assertEquals(12, record.outputTokens);
+    assertEquals(first + ready, record.responseBody);
+    assertEquals(wire, record.upstreamResponseBody);
+  }
+
   public void testDirectSseSharesOnlyTheUnchangedResponse() throws Exception {
     String first = ": ping\r\n\r\n";
     String wire = first + "data: " + "中🙂".repeat(12000);

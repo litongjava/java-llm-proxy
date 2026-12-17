@@ -622,16 +622,22 @@ public class ProxyService {
       boolean direct = events != null && !events.transformed() && !streamHooks.active() && capture == null;
       while (true) {
         if (direct) {
-          SseFrameReader.Chunk chunk = frames.nextChunk();
+          // Flush the first output on its own. Never wait for another read to fill a chunk.
+          SseFrameReader.Chunk chunk = record.firstByteMs == 0 ? frames.nextChunk() : frames.nextBatch();
           if (chunk == null) break;
-          Kv event = format.usageFrame(record, chunk.wire(), chunk.offset(), chunk.length());
-          if (event != null) {
-            issuers.observeFrame(events.session(), events.issuer(), chunk.length(), event);
-            if (record.firstByteMs == 0 && StreamOutputService.hasOutput(event)) {
-              record.firstByteMs = Math.max(1, System.currentTimeMillis() - record.timestamp);
+          int offset = chunk.offset();
+          for (int i = 0; i < chunk.frameCount(); i++) {
+            int length = chunk.frameLength(i);
+            Kv event = format.usageFrame(record, chunk.wire(), offset, length);
+            if (event != null) {
+              issuers.observeFrame(events.session(), events.issuer(), length, event);
+              if (record.firstByteMs == 0 && StreamOutputService.hasOutput(event)) {
+                record.firstByteMs = Math.max(1, System.currentTimeMillis() - record.timestamp);
+              }
             }
+            offset += length;
           }
-          index++;
+          index += chunk.frameCount();
           forwarded += chunk.length();
           if (!sendStreamFrame(downstream, chunk)) throw new DownstreamDisconnectedException();
           continue;
