@@ -30,6 +30,9 @@ import okio.Okio;
 public class OAuthTransportService {
   public Kv payload(Provider provider, Kv body, String model, String endpoint) {
     if (!"oauth".equals(provider.authType)) { return body; }
+    if (KimiTransportService.supports(provider)) {
+      return body.set("model", KimiTransportService.upstreamModel(ProxyJson.text(body, "model", model)));
+    }
     if (QoderTransportService.supports(provider.upstreamType)) { return Aop.get(QoderTransportService.class).payload(provider.upstreamType, body, model, endpoint); }
     if ("zcode".equals(provider.upstreamType)) { return Aop.get(ZCodeTransportService.class).payload(body, endpoint); }
     if ("codearts".equals(provider.upstreamType)) { return Aop.get(CodeArtsTransportService.class).payload(body, model, endpoint); }
@@ -119,11 +122,11 @@ public class OAuthTransportService {
       request.header("Accept", "text/event-stream");
     } else if ("codex".equals(provider.upstreamType)) {
       request.header("originator", "codex_cli_rs").header("OpenAI-Beta", "responses=experimental").header("Accept", "text/event-stream");
-    } else if ("kimi".equals(provider.upstreamType) || "kimi-ai".equals(provider.upstreamType)) {
+    } else if (KimiTransportService.supports(provider)) {
       String version = EnvUtils.get("proxy.client-version", "1.0.0");
       request.header("User-Agent", "JavaLLMProxy/" + version).header("X-Msh-Platform", "JavaLLMProxy")
           .header("X-Msh-Version", version).header("X-Msh-Device-Name", EnvUtils.get("HOSTNAME", EnvUtils.get("COMPUTERNAME", "llm-proxy")))
-          .header("X-Msh-Device-Model", PluginService.os() + "/" + PluginService.arch())
+          .header("X-Msh-Device-Model", PluginService.os() + " " + PluginService.arch())
           .header("X-Msh-Device-Id", ProxyJson.text(provider.metadata, "device_id", provider.id));
     } else if ("antigravity".equals(provider.upstreamType)) {
       request.header("User-Agent", EnvUtils.get("proxy.oauth.antigravity.user-agent", "antigravity/hub/2.9.1 darwin/arm64 google-api-nodejs-client/10.3.0"))

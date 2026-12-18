@@ -1476,7 +1476,7 @@ fn zcode_inspection_requires_the_default_model_to_belong_to_the_managed_provider
 }
 
 #[test]
-fn kimi_code_config_preserves_existing_tables_and_uses_openai_provider() {
+fn kimi_code_config_preserves_existing_tables_and_uses_openai_responses() {
     let home = agent_test_home("kimi-code-agent-config");
     let path = home.join(".kimi-code/config.toml");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1506,6 +1506,7 @@ model = "model"
     let value: toml::Value = toml::from_str(&rendered).unwrap();
 
     assert_eq!(value["theme"].as_str(), Some("dark"));
+    assert_eq!(value["providers"]["other"]["type"].as_str(), Some("openai"));
     assert_eq!(
         value["providers"]["other"]["base_url"].as_str(),
         Some("https://example.com/v1")
@@ -1513,7 +1514,7 @@ model = "model"
     assert_eq!(value["default_model"].as_str(), Some("cpa-gui/gpt-test"));
     assert_eq!(
         value["providers"][MANAGED_AGENT_PROVIDER_ID]["type"].as_str(),
-        Some("openai")
+        Some("openai_responses")
     );
     assert_eq!(
         value["providers"][MANAGED_AGENT_PROVIDER_ID]["base_url"].as_str(),
@@ -1538,6 +1539,13 @@ model = "model"
         inspect_kimi_code_agent_config(&path, 8317, DEFAULT_API_KEY).unwrap(),
         (true, Some("gpt-test".to_string()))
     );
+    for (kind, configured) in [("openai", true), ("anthropic", false)] {
+        fs::write(&path, rendered.replace("openai_responses", kind)).unwrap();
+        assert_eq!(
+            inspect_kimi_code_agent_config(&path, 8317, DEFAULT_API_KEY).unwrap(),
+            (configured, Some("gpt-test".to_string()))
+        );
+    }
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -1611,7 +1619,7 @@ fn kimi_and_grok_toml_restore_preserves_runtime_fields_and_original_selection() 
     let kimi_original = r#"default_model = "cpa-gui/original"
 
 [providers.cpa-gui]
-type = "openai_responses"
+type = "openai"
 base_url = "https://original.example/v1"
 api_key = "original-key"
 
@@ -1628,6 +1636,7 @@ model = "original"
     )
     .unwrap();
     let mut kimi_runtime = kimi_managed.parse::<Document>().unwrap();
+    assert_eq!(kimi_runtime["providers"][MANAGED_AGENT_PROVIDER_ID]["type"].as_str(), Some("openai_responses"));
     kimi_runtime
         .as_table_mut()
         .insert("runtime_added", value(true));
@@ -1644,7 +1653,7 @@ model = "original"
     assert_eq!(kimi["runtime_added"].as_bool(), Some(true));
     assert_eq!(
         kimi["providers"][MANAGED_AGENT_PROVIDER_ID]["type"].as_str(),
-        Some("openai_responses")
+        Some("openai")
     );
     assert_eq!(
         kimi["providers"][MANAGED_AGENT_PROVIDER_ID]["runtime_custom"].as_str(),

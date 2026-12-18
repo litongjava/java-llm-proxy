@@ -19,6 +19,7 @@ export const canResetCodexQuota = (file: AuthFile, quota: QuotaState): boolean =
   providerForFile(file) === 'codex'
   && !readBoolean(file, 'disabled')
   && quota.status !== 'loading'
+  && !quota.resetCreditsPending && !quota.resetCreditsStale
   && (quota.resetCredits ?? 0) > 0;
 
 async function runConfirmedQuotaAction(

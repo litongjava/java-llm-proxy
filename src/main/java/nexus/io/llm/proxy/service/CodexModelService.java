@@ -134,7 +134,7 @@ public class CodexModelService {
     if (account != null) { request.header("ChatGPT-Account-Id", account); }
     ManagementHttpService http = Aop.get(ManagementHttpService.class);
     String proxy = ProxyJson.text(credential, "proxy_url", ProxyJson.text(credential, "proxy-url", http.configuredProxy()));
-    try (Response response = UniChatClient.execute(http.client(proxy, 5), request.build())) {
+    try (Response response = UniChatClient.execute(http.client(proxy, 15), request.build())) {
       if (!response.isSuccessful() || response.body() == null) { throw new IOException("Codex model discovery failed"); }
       byte[] bytes = response.body().byteStream().readNBytes(MAX_BYTES + 1);
       if (bytes.length > MAX_BYTES) { throw new IOException("Codex catalog too large"); }

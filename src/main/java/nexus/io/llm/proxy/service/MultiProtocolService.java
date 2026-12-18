@@ -36,7 +36,8 @@ public class MultiProtocolService {
     validate(resolved);
     resolved.protocol = supports(provider, protocol) ? protocol : provider.protocol;
     resolved.baseUrl = provider.protocolEndpoints.get(resolved.protocol).replaceAll("/+$", "");
-    resolved.upstreamType = "multi-protocol";
+    // OAuth transports still need the account type for provider-specific payloads and headers.
+    if (!"oauth".equals(provider.authType)) { resolved.upstreamType = "multi-protocol"; }
     return resolved;
   }
 }

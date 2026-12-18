@@ -293,7 +293,7 @@ public class ProtocolEventStream extends InputStream {
       }
       result.append(event("message_delta", Kv.create().set("delta", Kv.create().set("stop_reason", ProtocolStopReason.anthropic(finishReason, !tools.isEmpty())).set("stop_sequence", null))
           .set("usage", "gemini".equals(from) ? geminiUsage.anthropic(usage)
-              : Kv.create().set("input_tokens", inputTokens).set("output_tokens", outputTokens))));
+              : ProtocolConversionService.withBilling(usage, Kv.create().set("input_tokens", inputTokens).set("output_tokens", outputTokens)))));
       result.append(event("message_stop", Kv.create()));
     } else if ("gemini".equals(to)) {
       List<Kv> parts = new ArrayList<>();
@@ -304,7 +304,8 @@ public class ProtocolEventStream extends InputStream {
         parts.add(part);
       }
       result.append(event(null, Kv.create().set("candidates", List.of(Kv.create().set("index", 0).set("content", Kv.create().set("role", "model").set("parts", parts)).set("finishReason", ProtocolStopReason.gemini(finishReason))))
-          .set("usageMetadata", Kv.create().set("promptTokenCount", inputTokens).set("candidatesTokenCount", outputTokens).set("totalTokenCount", inputTokens + outputTokens))));
+          .set("usageMetadata", ProtocolConversionService.withBilling(usage, Kv.create().set("promptTokenCount", inputTokens)
+              .set("candidatesTokenCount", outputTokens).set("totalTokenCount", inputTokens + outputTokens)))));
     } else if ("responses".equals(to)) {
       if (reasoningIndex >= 0) {
         // Plain thinking is display-only: the stream already carried the text, so the

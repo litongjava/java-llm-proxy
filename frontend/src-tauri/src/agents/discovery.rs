@@ -3918,10 +3918,10 @@ pub(crate) fn inspect_kimi_code_agent_config(
         .map(str::to_string);
     let configured = selected.is_some()
         && model.is_some()
-        && provider
-            .and_then(|provider| provider.get("type"))
-            .and_then(toml::Value::as_str)
-            == Some("openai")
+        && matches!(
+            provider.and_then(|provider| provider.get("type")).and_then(toml::Value::as_str),
+            Some("openai_responses" | "openai")
+        )
         && provider
             .and_then(|provider| provider.get("base_url"))
             .and_then(toml::Value::as_str).is_some_and(|url| tool_base_url_matches(url, &expected_base, "kimi-code"))

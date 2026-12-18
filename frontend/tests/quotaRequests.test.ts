@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { managementApi } from '../src/services/managementApi';
-import { consumeCodexResetCredit, loadQuota } from '../src/services/quotaService';
+import { consumeCodexResetCredit, enrichCodexResetCredits, loadQuota, type AuthFile } from '../src/services/quotaService';
 
 const success = (body: unknown) => ({ status_code: 200, body });
 const codexUsage = {
@@ -9,6 +9,7 @@ const codexUsage = {
   rate_limit_reset_credits: { available_count: 2, applicable_available_count: 0 },
 };
 const codexFile = { name: 'codex-test.json', provider: 'codex', auth_index: 1 };
+const loadWithCredits = async (file: AuthFile) => enrichCodexResetCredits(file, await loadQuota(file));
 
 type Request = { url: string; method: string; header: Record<string, string>; data?: string; authIndex: string };
 let post: ReturnType<typeof spyOn>;
@@ -56,7 +57,7 @@ describe('quota API compatibility', () => {
   it('Codex 使用新请求头和嵌套账户信息；积分详情失败仍显示用量及 usage 回退次数', async () => {
     handler = (request) => request.url.endsWith('/usage')
       ? success(codexUsage) : { statusCode: 403, bodyText: '{"error":"credits forbidden"}' };
-    const result = await loadQuota({
+    const result = await loadWithCredits({
       ...codexFile,
       metadata: { id_token: { chatgpt_account_id: 'account-test', plan_type: 'pro', chatgpt_subscription_active_until: '2030-01-01T00:00:00Z' } },
     });
@@ -70,26 +71,26 @@ describe('quota API compatibility', () => {
       expect(call.header.Authorization).toBe('Bearer $TOKEN$');
     }
     const creditCallIndex = calls.findIndex((call) => call.url.endsWith('/rate-limit-reset-credits'));
-    expect(post.mock.calls[creditCallIndex][2]).toEqual({ timeoutMs: 8000 });
+    expect(post.mock.calls[creditCallIndex][2]).toEqual({ timeoutMs: 30_000 });
   });
 
   it('Codex 保留零次数，usage 的适用次数优先于详情，并优先使用用量接口套餐', async () => {
     handler = (request) => request.url.endsWith('/usage')
       ? success({ ...codexUsage, plan_type: 'team' })
       : success({ availableCount: 0, applicableAvailableCount: 3, credits: [] });
-    expect(await loadQuota({ ...codexFile, plan_type: 'pro' })).toMatchObject({
+    expect(await loadWithCredits({ ...codexFile, plan_type: 'pro' })).toMatchObject({
       status: 'success', plan: 'team', resetCredits: 0, resetCreditsApplicable: 0,
     });
   });
 
   it('Codex 详情空列表不能覆盖 usage 报告的可用次数', async () => {
     handler = (request) => success(request.url.endsWith('/usage') ? codexUsage : { credits: [] });
-    expect(await loadQuota(codexFile)).toMatchObject({ status: 'success', resetCredits: 2 });
+    expect(await loadWithCredits(codexFile)).toMatchObject({ status: 'success', resetCredits: 2 });
   });
 
   it('Codex 详情返回坏数据时报告非致命错误而不是吞掉失败', async () => {
     handler = (request) => success(request.url.endsWith('/usage') ? codexUsage : { unexpected: true });
-    const result = await loadQuota(codexFile);
+    const result = await loadWithCredits(codexFile);
     expect(result.status).toBe('success');
     expect(result.resetCredits).toBe(2);
     expect(result.resetCreditsError).toContain('unrecognized data');
@@ -243,7 +244,7 @@ describe('quota request synchronization', () => {
     expect(second).toBe(first);
     release();
     await Promise.all([first, second]);
-    expect(calls).toHaveLength(2);
+    expect(calls.map(call => call.url)).toEqual(['https://chatgpt.com/backend-api/wham/usage']);
   });
 
   it('重置期间刷新等待重置结果，连续点击只消费一次且随后重查用量', async () => {
@@ -282,7 +283,7 @@ describe('quota request synchronization', () => {
     expect(calls.some((request) => request.url.endsWith('/consume'))).toBe(false);
     release();
     await Promise.all([refresh, reset]);
-    expect(calls.map((request) => request.method)).toEqual(['GET', 'GET', 'POST', 'GET', 'GET']);
+    expect(calls.map((request) => request.method)).toEqual(['GET', 'POST', 'GET', 'GET']);
   });
 
   it('重置失败后释放锁，允许重新刷新', async () => {

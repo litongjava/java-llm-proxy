@@ -127,9 +127,9 @@ export function QuotaPage() {
     const key = quotaKey(file);
     if (getQuotaCacheSnapshot()[key]?.status === 'loading') return;
     const cacheGeneration = captureQuotaCacheGeneration();
-    updateQuotaCache((current) => ({ ...current, [key]: { status: 'loading', rows: [] } }));
+    updateQuotaCache((current) => ({ ...current, [key]: { ...current[key], status: 'loading', rows: [], actionResult: undefined } }));
     const result = await loadQuota(file);
-    commitFetchedQuota(cacheGeneration, file, result);
+    void commitFetchedQuota(cacheGeneration, file, result);
   }, [t]);
 
   const resetQuota = useQuotaReset(askConfirmation, setError);
@@ -150,7 +150,7 @@ export function QuotaPage() {
         const batch = files.slice(index, index + REFRESH_CONCURRENCY);
         await Promise.all(batch.map(async (file) => {
           const result = await loadQuota(file);
-          commitFetchedQuota(cacheGeneration, file, result);
+          void commitFetchedQuota(cacheGeneration, file, result);
         }));
       }
     } finally {
@@ -256,8 +256,8 @@ export function QuotaCard({ file, quota, onRefresh, onReset }: { file: AuthFile;
       </> : null}
       {quota.status === 'success' && (provider === 'codex' || provider === 'claude') ? <div className="quota-reset-credit-summary surface-section surface-muted">
         {(quota.creditsUnlimited || quota.creditBalance !== undefined) ? <span>{t('quota.creditBalance')} <strong>{quota.creditsUnlimited ? t('quota.creditUnlimited') : quota.creditBalance}</strong></span> : null}
-        <ResetCreditExpiries quota={quota} />
-        <MessageNotice message={quota.resetCreditsError ? name + ': ' + t('quota.resetCreditsWarning', { error: quota.resetCreditsError }) : null} />
+        <ResetCreditExpiries quota={quota} codex={provider === 'codex'} />
+        {provider === 'claude' && quota.resetCreditsError ? <MessageNotice message={name + ': ' + t('quota.resetCreditsWarning', { error: quota.resetCreditsError })} /> : null}
       </div> : null}
       {quota.status === 'success' ? <div className="quota-row-list">{groups.map((group, groupIndex) => <section className="quota-model-group" key={groupIndex}>
         {group.label ? <div className="quota-model-heading"><h3>{group.label}</h3>{group.description ? <p>{group.description}</p> : null}</div> : null}

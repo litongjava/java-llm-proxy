@@ -4090,7 +4090,7 @@ pub(crate) fn build_kimi_code_agent_config(
 
     let providers = ensure_toml_child_table(document.as_table_mut(), "providers");
     let provider = ensure_toml_child_table(providers, MANAGED_AGENT_PROVIDER_ID);
-    set_codex_table_item(provider, "type", value("openai"));
+    set_codex_table_item(provider, "type", value("openai_responses"));
     set_codex_table_item(provider, "base_url", value(base_url));
     set_codex_table_item(provider, "api_key", value(api_key));
 

@@ -278,9 +278,9 @@ export function AuthFileManagementPage({ initialProvider }: { initialProvider?: 
     const key = quotaKey(file);
     if (getQuotaCacheSnapshot()[key]?.status === 'loading') return;
     const cacheGeneration = captureQuotaCacheGeneration();
-    updateQuotaCache((current) => ({ ...current, [key]: { status: 'loading', rows: [] } }));
+    updateQuotaCache((current) => ({ ...current, [key]: { ...current[key], status: 'loading', rows: [], actionResult: undefined } }));
     const result = await loadQuota(file);
-    commitFetchedQuota(cacheGeneration, file, result);
+    void commitFetchedQuota(cacheGeneration, file, result);
   };
 
   const refreshAllQuotas = async () => {

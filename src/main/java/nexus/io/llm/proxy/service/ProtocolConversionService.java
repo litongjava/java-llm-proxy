@@ -370,7 +370,7 @@ public class ProtocolConversionService {
           ? message.containsKey("tool_calls") ? "tool_calls" : "stop" : ProtocolStopReason.chat(sourceFinish);
       canonical = Kv.create().set("id", ProxyJson.text(input, "id", "chatcmpl-" + SnowflakeIdUtils.id())).set("object", "chat.completion").set("model", model)
           .set("choices", List.of(Kv.create().set("index", 0).set("message", message).set("finish_reason", finish)))
-          .set("usage", Kv.create().set("prompt_tokens", (int) in).set("completion_tokens", (int) out).set("total_tokens", (int) (in + out)));
+          .set("usage", withBilling(usage, Kv.create().set("prompt_tokens", (int) in).set("completion_tokens", (int) out).set("total_tokens", (int) (in + out))));
       if ("gemini".equals(from)) {
         canonical.set("usage", geminiUsage.openAi(usage));
       } else if ("anthropic".equals(from)) {
@@ -391,11 +391,11 @@ public class ProtocolConversionService {
       return Kv.create().set("id", canonical.get("id")).set("type", "message").set("role", "assistant").set("model", model)
           .set("content", ProxyJson.list(converted.get("messages")).isEmpty() ? List.of() : ProxyJson.object(ProxyJson.list(converted.get("messages")).getFirst()).get("content"))
           .set("stop_reason", ProtocolStopReason.anthropic(finishReason, message.containsKey("tool_calls"))).set("stop_sequence", null)
-          .set("usage", "gemini".equals(from) ? geminiUsage.anthropic(usage) : Kv.create().set("input_tokens", in).set("output_tokens", out));
+          .set("usage", "gemini".equals(from) ? geminiUsage.anthropic(usage) : withBilling(usage, Kv.create().set("input_tokens", in).set("output_tokens", out)));
     }
     if ("gemini".equals(to)) {
       return Kv.create().set("candidates", List.of(Kv.create().set("index", 0).set("content", ProxyJson.list(converted.get("contents")).getFirst()).set("finishReason", ProtocolStopReason.gemini(finishReason))))
-          .set("usageMetadata", Kv.create().set("promptTokenCount", in).set("candidatesTokenCount", out).set("totalTokenCount", in + out)).set("modelVersion", model);
+          .set("usageMetadata", withBilling(usage, Kv.create().set("promptTokenCount", in).set("candidatesTokenCount", out).set("totalTokenCount", in + out))).set("modelVersion", model);
     }
     List<Kv> output = new ArrayList<>(ProxyJson.list(converted.get("input")).stream().map(ProxyJson::object).toList());
     // Chat upstreams stream their thinking outside the message text; keep it as a Responses
@@ -422,7 +422,13 @@ public class ProtocolConversionService {
     if (!details.containsKey("reasoning_tokens")) { details = ProxyJson.object(usage.get("completion_tokens_details")); }
     Object reasoning = details.containsKey("reasoning_tokens") ? details.get("reasoning_tokens") : usage.get("reasoning_tokens");
     if (reasoning != null) { result.set("output_tokens_details", Kv.create().set("reasoning_tokens", reasoning)); }
-    return result;
+    return withBilling(usage, result);
+  }
+
+  static Kv withBilling(Kv source, Kv target) {
+    if (source.containsKey("cost")) { target.set("cost", source.get("cost")); }
+    if (source.containsKey("opencode")) { target.set("opencode", source.get("opencode")); }
+    return target;
   }
 
   private Object responsesToolOutput(Object value) {

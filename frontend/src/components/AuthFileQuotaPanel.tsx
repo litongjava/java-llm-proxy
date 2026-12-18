@@ -6,7 +6,7 @@ import { LoaderCircle, RefreshCw } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { MessageNotice } from '../appNotice';
 import { usePrivacyMask } from '../privacy';
-import { formatQuotaTimestamp, type AuthFile, type QuotaState } from '../services/quotaService';
+import { formatQuotaTimestamp, providerForFile, type AuthFile, type QuotaState } from '../services/quotaService';
 import { canResetQuota, hasPendingClaudeReset } from '../services/quotaActions';
 import { formatQuotaReset, useQuotaClock } from '../services/quotaTime';
 import './AuthFileQuotaPanel.css';
@@ -23,6 +23,7 @@ export function AuthFileQuotaPanel({ quota, file, disabled, onRefresh, onReset, 
   const { locale, t } = useI18n();
   const now = useQuotaClock() + (quota.serverTimeOffsetMs ?? 0);
   const loading = quota.status === 'loading';
+  const provider = providerForFile(file);
   const privacy = usePrivacyMask();
   const name = privacy.credentialName(file);
   const error = privacy.text(quota.error ?? '');
@@ -85,8 +86,8 @@ export function AuthFileQuotaPanel({ quota, file, disabled, onRefresh, onReset, 
           {accountCreditsLabel ? <small>{t('quota.creditBalance')}: {accountCreditsLabel}</small> : null}
 
         </div> : null}
-        <ResetCreditExpiries quota={quota} />
-        <MessageNotice message={quota.resetCreditsError ? name + ': ' + t('quota.resetCreditsWarning', { error: quota.resetCreditsError }) : null} />
+        <ResetCreditExpiries quota={quota} codex={provider === 'codex'} />
+        {provider === 'claude' && quota.resetCreditsError ? <MessageNotice message={name + ': ' + t('quota.resetCreditsWarning', { error: quota.resetCreditsError })} /> : null}
       </> : null}
     </section>
   );

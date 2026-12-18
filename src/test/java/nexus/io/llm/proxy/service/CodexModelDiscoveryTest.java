@@ -27,6 +27,7 @@ public class CodexModelDiscoveryTest {
   private final String data = EnvUtils.get("proxy.data-dir");
   private final AtomicInteger calls = new AtomicInteger();
   private final CountDownLatch secondRequest = new CountDownLatch(1);
+  private volatile long delayMillis;
   private HttpServer server;
   private Path file;
   private Kv credential;
@@ -47,6 +48,10 @@ public class CodexModelDiscoveryTest {
     server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext("/codex/models", exchange -> {
       if (calls.incrementAndGet() == 2) { secondRequest.countDown(); }
+      if (delayMillis > 0) {
+        try { Thread.sleep(delayMillis); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+      }
       var headers = exchange.getRequestHeaders();
       boolean valid = "GET".equals(exchange.getRequestMethod()) && exchange.getRequestURI().getQuery().matches("client_version=.+")
           && "Bearer fixture-token".equals(headers.getFirst("Authorization")) && "fixture-account".equals(headers.getFirst("ChatGPT-Account-Id"))
@@ -83,6 +88,13 @@ public class CodexModelDiscoveryTest {
     assertFalse(model.containsKey("model_messages"));
     assertFalse(ProxyJson.parse(Files.readString(file)).containsKey("models"));
     assertEquals(1, calls.get());
+  }
+
+  @Test
+  public void coldDiscoveryAcceptsAResponseSlowerThanFiveSeconds() throws Exception {
+    delayMillis = 5500;
+    List<Kv> models = new CodexModelService().models("codex.json", credential);
+    assertEquals(List.of("gpt-test-new"), models.stream().map(model -> model.getStr("id")).toList());
   }
 
   @Test

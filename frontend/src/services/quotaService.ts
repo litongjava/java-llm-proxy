@@ -51,6 +51,8 @@ export type QuotaState = {
   resetCredits?: number;
   resetCreditsApplicable?: number;
   resetCreditsError?: string;
+  resetCreditsPending?: boolean;
+  resetCreditsStale?: boolean;
   resetCreditsEarliestExpiry?: string;
   resetCreditExpiries?: string[];
   subscriptionActiveUntil?: string;
@@ -489,10 +491,13 @@ export const quotaRowsFor = (provider: QuotaProvider, payload: unknown): QuotaRo
 
   if (provider === 'kimi') {
     const items: unknown[] = Array.isArray(value.limits) ? [...value.limits] : [];
+    const weeklyIndex = items.length;
+    let hasFiveHour = false;
+    let hasWeekly = false;
     if (isRecord(value.usage)) {
       items.push({ ...value.usage, label: readString(value.usage, 'name', 'title') || quotaText('quota.service.weekly') });
     }
-    return items
+    const rows = items
       .map((raw, index): QuotaRow | null => {
         if (!isRecord(raw)) return null;
         const detail = isRecord(raw.detail) ? raw.detail : raw;
@@ -500,27 +505,21 @@ export const quotaRowsFor = (provider: QuotaProvider, payload: unknown): QuotaRo
         const used = numberValue(detail.used);
         const remaining = numberValue(detail.remaining);
         const usedValue = used ?? (limit !== null && remaining !== null ? limit - remaining : null);
-        if (usedValue === null && limit === null) return null;
+        if (usedValue === null || limit === null || limit <= 0) return null;
         const window = isRecord(raw.window) ? raw.window : null;
         const duration = numberValue(window?.duration ?? raw.duration ?? detail.duration);
         const unit = (readString(window, 'timeUnit', 'time_unit')
           || readString(raw, 'timeUnit', 'time_unit')
           || readString(detail, 'timeUnit', 'time_unit')).toLowerCase().replace(/^time_unit_/, '');
-        const durationText = duration !== null && duration > 0
-          ? unit.startsWith('week')
-            ? quotaText('quota.service.duration.days', { count: duration * 7 })
-            : unit.startsWith('day')
-              ? quotaText('quota.service.duration.days', { count: duration })
-              : unit.startsWith('hour')
-                ? quotaText('quota.service.duration.hours', { count: duration })
-                : unit.startsWith('second')
-                  ? quotaText('quota.service.duration.seconds', { count: duration })
-                  : duration % 60 === 0
-                    ? quotaText('quota.service.duration.hours', { count: duration / 60 })
-                    : quotaText('quota.service.duration.minutes', { count: duration })
-          : '';
-        const durationLabel = durationText
-          ? quotaText('quota.service.window.duration', { duration: durationText })
+        const secondsPerUnit = unit.startsWith('week') ? WEEK_SECONDS
+          : unit.startsWith('day') ? 86_400
+          : unit.startsWith('hour') ? 3_600
+          : unit.startsWith('second') ? 1 : 60;
+        const seconds = (duration ?? 0) * secondsPerUnit;
+        if (seconds === FIVE_HOUR_SECONDS) hasFiveHour = true;
+        if (index === weeklyIndex || seconds === WEEK_SECONDS) hasWeekly = true;
+        const durationLabel = seconds > 0
+          ? quotaText('quota.service.window.duration', { duration: formatWindowDuration(seconds) })
           : '';
         return {
           label:
@@ -528,23 +527,39 @@ export const quotaRowsFor = (provider: QuotaProvider, payload: unknown): QuotaRo
             || readString(detail, 'name', 'title', 'scope')
             || durationLabel
             || quotaText('quota.service.limit.numbered', { index: index + 1 }),
-          remainingPercent: clampPercent(
-            limit !== null && limit > 0
-              ? (Math.max(0, limit - (usedValue ?? 0)) / limit) * 100
-              : (usedValue ?? 0) > 0
-                ? 0
-                : null,
-          ),
+          remainingPercent: clampPercent(((limit - usedValue) / limit) * 100),
           reset:
             absoluteResetLabel(
               detail.reset_at ?? detail.resetAt ?? detail.reset_time ?? detail.resetTime,
             )
             ?? relativeResetLabel(detail.reset_in ?? detail.resetIn ?? detail.ttl),
           resetAtMs: quotaResetFor(detail, ['reset_at', 'resetAt', 'reset_time', 'resetTime'], ['reset_in', 'resetIn', 'ttl']),
-          detail: limit === null ? undefined : `${usedValue ?? 0} / ${limit}`,
+          detail: `${usedValue} / ${limit}`,
         };
       })
       .filter((row): row is QuotaRow => row !== null);
+    if (!isRecord(value.usages)) return rows;
+    for (const [key, label] of [
+      ['limit_5h', quotaText('quota.service.window.duration', { duration: formatWindowDuration(FIVE_HOUR_SECONDS) })],
+      ['limit_7d', quotaText('quota.service.weekly')],
+      ['limit_month_total', quotaText('quota.service.kimi.monthlyTotal')],
+      ['limit_month_code', quotaText('quota.service.kimi.monthlyCode')],
+    ] as const) {
+      if ((key === 'limit_5h' && hasFiveHour) || (key === 'limit_7d' && hasWeekly)) continue;
+      const entry = value.usages[key];
+      if (!isRecord(entry)) continue;
+      const usedRatio = numberValue(entry.used_ratio);
+      if (usedRatio === null) continue;
+      const row = {
+        label,
+        remainingPercent: remainingFromUsedPercent(usedRatio * 100),
+        reset: absoluteResetLabel(entry.reset_time),
+        resetAtMs: quotaResetInstant(entry.reset_time),
+      };
+      if (key === 'limit_5h') rows.unshift(row);
+      else rows.push(row);
+    }
+    return rows;
   }
 
   if (provider === 'xai') {
@@ -951,12 +966,40 @@ const callCodexResetCredits = async (
     Originator: 'Codex Desktop',
   };
   if (accountId) header['Chatgpt-Account-Id'] = accountId;
-  const payload = await requestQuotaPayload(authIndex, CODEX_RESET_CREDITS_URL, header, 'GET', undefined, 8_000);
+  const payload = await requestQuotaPayload(authIndex, CODEX_RESET_CREDITS_URL, header, 'GET', undefined, 30_000);
   if (!isRecord(payload) || !['credits', 'available_count', 'availableCount', 'applicable_available_count', 'applicableAvailableCount'].some((key) => key in payload)) {
     throw new Error(quotaText('quota.service.error.resetCreditsInvalid'));
   }
   return codexResetCreditDetailsFor(payload);
 };
+
+export async function enrichCodexResetCredits(file: AuthFile, quota: QuotaState, previous?: QuotaState): Promise<QuotaState> {
+  if (quota.status !== 'success' || providerForFile(file) !== 'codex') return quota;
+  try {
+    const details = await callCodexResetCredits(file, codexMetadataFor(file).accountId);
+    const resetCredits = details.availableCount ?? quota.resetCredits;
+    return {
+      ...quota, resetCredits, resetCreditsPending: false,
+      resetCreditsApplicable: quota.resetCreditsApplicable ?? details.applicableAvailableCount ?? resetCredits,
+      resetCreditExpiries: details.expiries ?? quota.resetCreditExpiries,
+      resetCreditsEarliestExpiry: details.earliestExpiry,
+    };
+  } catch (error) {
+    // Usage can report a fresh count (including zero) even when credit details time out.
+    const cached = quota.resetCredits === undefined && previous?.resetCredits !== undefined;
+    const count = quota.resetCredits ?? previous?.resetCredits;
+    const expiries = previous && count && count === previous.resetCredits && !quota.resetCreditExpiries?.length
+      ? quotaResetExpiries(previous).filter(expiry => (quotaResetInstant(expiry) ?? 0) > Date.now())
+      : quota.resetCreditExpiries;
+    return {
+      ...quota, resetCreditsPending: false, resetCreditsStale: cached,
+      resetCreditsError: error instanceof Error ? error.message : String(error),
+      resetCredits: count,
+      resetCreditsApplicable: quota.resetCreditsApplicable ?? quota.resetCredits,
+      resetCreditExpiries: expiries, resetCreditsEarliestExpiry: expiries?.[0],
+    };
+  }
+}
 
 async function loadQuotaSnapshot(file: AuthFile): Promise<QuotaState> {
   if (quotaProviderForFile(file) === 'plugin') return loadPluginCredentialQuota(file);
@@ -990,21 +1033,14 @@ async function loadQuotaSnapshot(file: AuthFile): Promise<QuotaState> {
         ? loadAntigravityPlan(file)
         : Promise.resolve(undefined);
     let resetCreditsError: string | undefined;
-    const resetCreditsPromise = provider === 'codex'
-      ? callCodexResetCredits(file, codexAccountId).catch((error) => {
-        resetCreditsError = error instanceof Error ? error.message : String(error);
-        return null;
-      })
-      : Promise.resolve(null);
     const claudeGrantsPromise = provider === 'claude'
       ? readClaudeResetGrants(normalizeAuthIndex(file.auth_index ?? file.authIndex)).catch(() => {
         resetCreditsError = quotaText('quota.claude.readError');
         return undefined;
       }) : Promise.resolve(undefined);
-    const [payload, detectedPlan, resetCreditDetails, claudeResetGrants] = await Promise.all([
+    const [payload, detectedPlan, claudeResetGrants] = await Promise.all([
       payloadPromise,
       planPromise,
-      resetCreditsPromise,
       claudeGrantsPromise,
     ]);
     const rows = quotaRowsFor(provider, payload);
@@ -1024,7 +1060,7 @@ async function loadQuotaSnapshot(file: AuthFile): Promise<QuotaState> {
       };
     }
     const resetCredits = provider === 'codex'
-      ? resetCreditDetails?.availableCount ?? codexResetCreditsFor(payload)
+      ? codexResetCreditsFor(payload)
       : claudeResetGrants?.grants.reduce((sum, grant) => sum + grant.resetsLeft, 0);
     const usageCreditDetails = provider === 'codex' && isRecord(payload)
       ? codexResetCreditDetailsFor(payload.rate_limit_reset_credits ?? payload.rateLimitResetCredits)
@@ -1042,11 +1078,10 @@ async function loadQuotaSnapshot(file: AuthFile): Promise<QuotaState> {
         ? readDevinQuota(payload).subscriptionActiveUntil : codexMetadata?.subscriptionActiveUntil,
       claudeResetGrants,
       resetCreditsError,
-      resetCreditsApplicable: provider === 'claude' ? undefined : usageCreditDetails.applicableAvailableCount
-        ?? resetCreditDetails?.applicableAvailableCount ?? resetCredits,
+      resetCreditsApplicable: usageCreditDetails.applicableAvailableCount,
       resetCredits,
-      resetCreditExpiries: resetCreditDetails?.expiries ?? usageCreditDetails.expiries,
-      resetCreditsEarliestExpiry: resetCreditDetails?.earliestExpiry ?? claudeResetGrants?.grants.filter(grant => grant.resetsLeft > 0 && grant.endsAt).map(grant => grant.endsAt!).sort((a, b) => Date.parse(a) - Date.parse(b))[0],
+      resetCreditExpiries: usageCreditDetails.expiries,
+      resetCreditsEarliestExpiry: usageCreditDetails.earliestExpiry ?? claudeResetGrants?.grants.filter(grant => grant.resetsLeft > 0 && grant.endsAt).map(grant => grant.endsAt!).sort((a, b) => Date.parse(a) - Date.parse(b))[0],
       serverTimeOffsetMs: responseClock.serverTimeOffsetMs,
       fetchedAt: Date.now(),
     };
@@ -1087,7 +1122,7 @@ async function consumeCodexResetCreditSnapshot(file: AuthFile): Promise<QuotaSta
     'POST',
     JSON.stringify({ redeem_request_id: createRedeemRequestId() }),
   );
-  return loadQuotaSnapshot(file);
+  return enrichCodexResetCredits(file, await loadQuotaSnapshot(file));
 }
 
 const quotaRequests = new Map<string, Promise<QuotaState>>();

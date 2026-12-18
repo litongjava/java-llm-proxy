@@ -45,12 +45,13 @@ class Proxy:
         self.call('/v8/management/config/api-keys', {'operation': 'PUT', 'value': groups})
 
     @contextmanager
-    def socket(self, session, path=ROUTE, case='ok', auth='Authorization: Bearer local-client'):
+    def socket(self, session, path=ROUTE, case='ok', auth='Authorization: Bearer local-client', deflate=False):
         with socket.create_connection(('127.0.0.1', self.port), timeout=65) as conn, conn.makefile('rwb') as stream:
             key = base64.b64encode(os.urandom(16)).decode()
+            extensions = 'Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n' if deflate else ''
             stream.write((f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nUpgrade: websocket\r\n'
                           f'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n'
-                          f'X-Dcl-Session-Id: {session}\r\nX-Case: {case}\r\n{auth}\r\n\r\n').encode())
+                          f'{extensions}X-Dcl-Session-Id: {session}\r\nX-Case: {case}\r\n{auth}\r\n\r\n').encode())
             stream.flush()
             status = stream.readline()
             assert b' 101 ' in status, status
@@ -59,7 +60,12 @@ class Proxy:
                 name, value = line.split(b':', 1)
                 headers[name.lower()] = value.strip()
             assert headers[b'x-llm-proxy-responses-websocket'] == b'1'
-            assert b'sec-websocket-extensions' not in headers
+            if deflate:
+                extension, *params = [part.strip() for part in headers[b'sec-websocket-extensions'].split(b';')]
+                assert extension == b'permessage-deflate'
+                assert sorted(params) == [b'client_no_context_takeover', b'server_no_context_takeover']
+            else:
+                assert b'sec-websocket-extensions' not in headers
             yield stream
 
     def records(self, session):
@@ -165,10 +171,15 @@ class Mock(BaseHTTPRequestHandler):
                 body = json.loads(data)
                 self.turns.append((self.headers['X-Dcl-Session-Id'], body))
                 action = body['input']
-                if compressed:
+                if case in ('deflate', 'plain'):
                     reply = {'type': 'response.completed', 'response': {'id': f'r{index}', 'usage': USAGE}}
-                    encoded = encoder.compress(json.dumps(reply).encode()) + encoder.flush(zlib.Z_SYNC_FLUSH)
-                    send_frame(self.wfile, encoded[:-4], opcode=0x41)
+                    if index == 0:
+                        reply['response']['output_text'] = 'answer ' * 512
+                    if compressed:
+                        encoded = encoder.compress(json.dumps(reply).encode()) + encoder.flush(zlib.Z_SYNC_FLUSH)
+                        send_frame(self.wfile, encoded[:-4], opcode=0x41)
+                    else:
+                        send_frame(self.wfile, reply)
                     continue
                 if action.startswith('after-'):
                     _, stage, action = action.split('-')
@@ -273,19 +284,34 @@ def exercise(proxy, base):
     print('PASS: auth, prefixes, API group, native over non-native default, converted routes declined, account change')
 
     tools = [{'type': 'function', 'name': f'tool_{i}', 'description': 'Read source files. ' * 100} for i in range(19)]
-    for case in ('deflate', 'plain'):
+    for case, downstream in (('deflate', False), ('plain', False), ('deflate', True), ('plain', True)):
         before = len(Mock.gets)
-        with proxy.socket(case, case=case) as ws:
+        with proxy.socket(case, case=case, deflate=downstream) as ws:
             body = {'type': 'response.create', 'model': 'group/compression', 'input': 'full', 'tools': tools}
             for i, value in enumerate(('full', 'delta', 'abc中🚀' * 180000, 'after large')):
                 if i:
                     body.update(input=value, previous_response_id=f'r{i-1}')
-                send_frame(ws, body, True)
-                assert event(ws)['response']['id'] == f'r{i}'
+                if downstream:
+                    encoder = zlib.compressobj(wbits=-15)
+                    payload = encoder.compress(json.dumps(body).encode()) + encoder.flush(zlib.Z_SYNC_FLUSH)
+                    send_frame(ws, payload[:-4], masked=True, opcode=0x41)
+                else:
+                    send_frame(ws, body, True)
+                # Only the first reply exceeds t-io's 1 KiB compression threshold.
+                compressed = downstream and i == 0
+                assert ws.peek(1)[:1] == (b'\xc1' if compressed else b'\x81')
+                opcode, data = frame(ws)
+                assert opcode == 1
+                if compressed:
+                    data = zlib.decompressobj(-15).decompress(data + b'\x00\x00\xff\xff')
+                reply = json.loads(data)
+                if i == 0:
+                    assert reply['response']['output_text'] == 'answer ' * 512
+                assert reply['response']['id'] == f'r{i}'
                 assert Mock.turns[-1] == (case, dict(body, model='compression'))
             assert len(Mock.gets) == before + 1 and not Mock.posts
             assert 'permessage-deflate' in Mock.gets[-1][1]['Sec-WebSocket-Extensions']
-    print('PASS: compressed and declined upstream upgrades preserve tools, incremental input and plain downstream frames')
+    print('PASS: independent downstream/upstream deflate negotiation preserves tools and incremental input')
 
     def upgrade(args):
         position, code = args

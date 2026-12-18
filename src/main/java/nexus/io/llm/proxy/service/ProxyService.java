@@ -209,6 +209,9 @@ public class ProxyService {
     url = oauthTransport.url(provider, url, endpoint, record.stream);
     Request.Builder builder = new Request.Builder().url(url)
         .post(jsonBody(upstreamBody));
+    if (KimiTransportService.supports(provider)) {
+      builder.header("Accept", record.stream ? "text/event-stream" : "application/json");
+    }
     headers(request, before.request().headers(), builder, provider);
     oauthTransport.httpHeaders(provider, builder);
     PluginHookService.Prepared prepared = hooks.request(builder.build(), upstreamBody, record, provider);
@@ -544,8 +547,10 @@ public class ProxyService {
   }
 
   static void headers(HttpRequest request, Headers headers, Request.Builder builder, Provider provider) {
+    boolean kimi = KimiTransportService.supports(provider);
     headers.forEach(header -> {
       String name = header.getFirst();
+      if (kimi && KimiTransportService.skipClientHeader(name, provider.protocol)) { return; }
       if (!HeaderService.transport(name) && !HeaderService.secret(name) && !name.equalsIgnoreCase(ResponsesWebSocketSupport.FALLBACK_HEADER)
           && !name.equalsIgnoreCase("accept-encoding")
           && !name.equalsIgnoreCase("origin") && !name.equalsIgnoreCase("referer")) {

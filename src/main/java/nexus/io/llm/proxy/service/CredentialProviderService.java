@@ -51,7 +51,7 @@ public class CredentialProviderService {
         provider.headers = ProxyJson.object(credential.get("headers"));
         provider.protocol = switch (info.type) {
           case "codex" -> "responses";
-          case "claude", "kimi", "kimi-ai" -> "anthropic";
+          case "claude" -> "anthropic";
           case "antigravity", "vertex" -> "gemini";
           default -> "openai";
         };
@@ -79,6 +79,12 @@ public class CredentialProviderService {
           provider.baseUrl = apiBaseUrl(info.type, credential, base);
         }
         if ("zcode".equals(info.type)) { provider.baseUrl = Aop.get(ZCodeService.class).apiBaseUrl(credential); }
+        if (KimiTransportService.supports(provider)) {
+          if (!provider.baseUrl.endsWith("/v1")) { provider.baseUrl += "/v1"; }
+          for (String protocol : List.of("openai", "responses", "anthropic")) {
+            provider.protocolEndpoints.put(protocol, provider.baseUrl);
+          }
+        }
         List<?> availableModels = ProxyJson.list(credential.get("models"));
         if (channels.supports(info.type)) {
           try {

@@ -4,6 +4,7 @@ import { Switch } from '../components/Switch';
 import { getUsageEvents, saveUsageEventsExport } from '../services/usage';
 import type { UsageEventPage, UsageRecord, UsageEventQuery } from '../services/usage';
 import { usagePreferences } from '../services/usagePreferences';
+import { copyText } from '../services/clipboard';
 import { RequestDetailDialog } from '../components/RequestDetailDialog';
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { save } from '../services/platform';
@@ -507,7 +508,7 @@ export function EventsView({
   const feedback = useAppNotice();
   const copyError = async (detail: string) => {
     try {
-      await navigator.clipboard.writeText(detail);
+      await copyText(detail);
       feedback.showNotice({ key: 'usage.events.errorCopied' });
     } catch {
       feedback.showNotice({ key: 'common.copyFailed' }, 'error');

@@ -250,6 +250,53 @@ describe('quotaRowsFor', () => {
     expect(rows[0].resetAtMs).toBeGreaterThan(Date.now());
   });
 
+  it('Kimi 在 5 小时和周额度之后分别显示月总额度、月编程额度及重置时间', () => {
+    const rows = quotaRowsFor('kimi', {
+      limits: [{ window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' }, detail: { limit: 50, remaining: 40 } }],
+      usage: { limit: 200, used: 120 },
+      usages: {
+        limit_5h: { used_ratio: 0.99 },
+        limit_7d: { used_ratio: 0.95 },
+        limit_month_code: { used_ratio: '0.6', reset_time: '2030-01-15T00:00:00Z' },
+        limit_month_total: { used_ratio: 0.2529, reset_time: '2030-02-01T00:00:00Z' },
+      },
+    });
+    expect(rows.map(row => row.label)).toEqual(['5 hours window', 'Weekly quota', 'Monthly total quota', 'Monthly coding quota']);
+    expect(rows.map(row => row.remainingPercent)).toEqual([80, 40, 74.71, 40]);
+    expect(rows[2].resetAtMs).toBe(Date.parse('2030-02-01T00:00:00Z'));
+    expect(rows[3].resetAtMs).toBe(Date.parse('2030-01-15T00:00:00Z'));
+    expect(rows[2].detail).toBeUndefined();
+  });
+
+  it('Kimi 从 usages 补齐缺失的 5 小时和周额度，不覆盖旧版有效窗口', () => {
+    const usages = {
+      limit_7d: { used_ratio: '0.25', reset_time: '2030-01-07T00:00:00Z' },
+      limit_5h: { used_ratio: 0.1, reset_time: '2030-01-01T05:00:00Z' },
+    };
+    expect(quotaRowsFor('kimi', { usages })).toMatchObject([
+      { label: '5 hours window', remainingPercent: 90, resetAtMs: Date.parse(usages.limit_5h.reset_time) },
+      { label: 'Weekly quota', remainingPercent: 75, resetAtMs: Date.parse(usages.limit_7d.reset_time) },
+    ]);
+    const limits = [{ window: { duration: 5, timeUnit: 'TIME_UNIT_HOUR' }, detail: { limit: 100, used: 40 } }];
+    expect(quotaRowsFor('kimi', { limits, usages }).map(row => row.remainingPercent)).toEqual([60, 75]);
+    expect(quotaRowsFor('kimi', { usage: { limit: 100, used: 80 }, usages }).map(row => row.remainingPercent)).toEqual([90, 20]);
+    expect(quotaRowsFor('kimi', { usage: { limit: 100 }, usages }).map(row => row.remainingPercent)).toEqual([90, 75]);
+  });
+
+  it('Kimi 仅展示返回了有效使用比例的额度，区分零用量和耗尽', () => {
+    for (const key of ['limit_5h', 'limit_7d', 'limit_month_code', 'limit_month_total']) {
+      for (const used_ratio of [null, undefined, true, ' ', 'invalid', Infinity]) {
+        expect(quotaRowsFor('kimi', { usages: { [key]: { used_ratio } } })).toEqual([]);
+      }
+      for (const [used_ratio, remainingPercent] of [[0, 100], [1, 0], [1.2, 0], [-0.1, 100]]) {
+        const rows = quotaRowsFor('kimi', { usages: { [key]: { used_ratio, reset_time: 'invalid' } } });
+        expect(rows).toHaveLength(1);
+        expect(rows[0].remainingPercent).toBe(remainingPercent);
+        expect(rows[0].resetAtMs).toBeUndefined();
+      }
+    }
+  });
+
   it('Antigravity 把 5h 排在周窗口前，兼容百分数字符串且不修改响应', () => {
     const buckets = [{ window: 'weekly', remainingFraction: '40%' }, { window: 'five_hour', remaining_fraction: 0.8 }];
     const rows = quotaRowsFor('antigravity', { groups: [{ displayName: 'Gemini', buckets }] });
