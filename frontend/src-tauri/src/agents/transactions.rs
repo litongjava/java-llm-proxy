@@ -552,6 +552,10 @@ fn commit_config_transaction(
     }
     let mut previous = before.clone();
     let mut target = after.clone();
+    #[cfg(windows)]
+    if client == "antigravity-cli" {
+        stage_agyp_launcher(&mut previous, &mut target)?;
+    }
     if client != PI_AGENT_ID && client != AgentClient::Codex.id() {
         let managed_paths = integration_managed_paths(client, paths);
         let managed_len = managed_paths.len();

@@ -1293,7 +1293,7 @@ export const en: Record<MessageKey, string> = {
   "agents.copilotSetup.failed": "One-time setup failed. Enable built-in Copilot, save the model configuration, and use VS Code 1.141 or later before retrying.",
   "agents.copilotSetup.timeout": "The assistant did not confirm within two minutes. Close any leftover Extension Development Host window, check the default profile and enabled Copilot, then retry. Keep normal editor windows open.",
   'agents.description.antigravityCli': 'Configure Antigravity CLI with CPA’s Gemini-compatible API',
-  'agents.modify.antigravityCliHint': 'Use Launch on this page after applying configuration. CPA supplies the endpoint and key to that CLI process. Running agy directly requires setting the environment variables yourself.',
+  'agents.modify.antigravityCliHint': 'Use Launch for the proxy, or run agyp in a terminal with the default Windows installation. Only that process receives the endpoint and key. agy keeps its original sign-in method.',
   'agents.description.workbuddy': 'Configures a WorkBuddy custom model using the CPA OpenAI Chat Completions API',
   'agents.modify.workbuddyHint': 'After applying, select “CPA:model name” in WorkBuddy. Restart the app if it is missing; existing conversations keep their selected model.',
   'agents.description.zcode': 'Uses the CPA Anthropic Messages API and dynamic model catalog',

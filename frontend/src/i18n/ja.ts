@@ -1293,7 +1293,7 @@ export const jaOverrides = {
   "agents.copilotSetup.failed": "一時設定に失敗しました。内蔵 Copilot を有効にし、モデル設定を保存して、VS Code 1.141 以降で再試行してください。",
   "agents.copilotSetup.timeout": "2 分以内に完了を確認できませんでした。残った「Extension Development Host」を閉じ、既定プロファイルと Copilot の有効化を確認して再試行してください。通常のエディターは閉じる必要はありません。",
   'agents.description.antigravityCli': 'CPA の Gemini 互換 API で Antigravity CLI を設定',
-  'agents.modify.antigravityCliHint': '設定適用後はこのページの起動ボタンを使用してください。CPA が CLI プロセスに接続先とキーを渡します。agy を直接実行する場合は環境変数の設定が必要です。',
+  'agents.modify.antigravityCliHint': '「起動」でプロキシを使用します。Windows の既定の場所にインストールした場合は、端末から agyp でも起動できます。接続先とキーはそのプロセスだけに渡され、agy は元のログイン方法を使います。',
   'agents.description.workbuddy': 'CPA の OpenAI Chat Completions API で WorkBuddy のカスタムモデルを設定',
   'agents.modify.workbuddyHint': '適用後、WorkBuddy で「CPA:モデル名」を選択してください。表示されない場合は App を再起動してください。既存の会話のモデルは自動で切り替わりません。',
   'agents.description.zcode': 'CPA の Anthropic Messages API と動的モデルカタログを使用',

@@ -1278,7 +1278,7 @@ export const zhCN = {
   "agents.copilotSetup.failed": "一次性配置未完成。请确认已启用内置 Copilot、保存模型配置，并使用 VS Code 1.141 或更新版本，再重试。",
   "agents.copilotSetup.timeout": "两分钟内未收到助手确认。请关闭遗留的“扩展开发宿主”窗口，确认 VS Code 使用默认配置文件且 Copilot 已启用，再重试。普通编辑器窗口无需关闭。",
   'agents.description.antigravityCli': '使用 CPA 的 Gemini 兼容接口配置 Antigravity CLI',
-  'agents.modify.antigravityCliHint': '应用后请使用此页的启动按钮，CPA 会为本次 CLI 进程注入地址和密钥。直接运行 agy 需要自行设置环境变量。',
+  'agents.modify.antigravityCliHint': '点击“启动”通过代理运行。Windows 默认安装目录下也可在终端运行 agyp。仅本次进程使用代理地址和密钥，agy 保留原有登录方式。',
   'agents.description.workbuddy': '使用 CPA 的 OpenAI Chat Completions 接口配置 WorkBuddy 自定义模型',
   'agents.modify.workbuddyHint': '应用后，在 WorkBuddy 的模型选择器中选择「CPA:模型名」。若未显示，请重启 App；已有会话的模型不会自动切换。',
   'agents.description.zcode': '使用 CPA 的 Anthropic Messages 接口和动态模型目录',

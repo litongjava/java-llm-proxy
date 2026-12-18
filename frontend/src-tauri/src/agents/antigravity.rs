@@ -6,6 +6,7 @@ mod tests;
 
 pub(crate) const ANTIGRAVITY_CONNECTION_FILE: &str = "cpa-connection.json";
 const CLI_MODEL_LABEL: &str = "CPA (EasyCLIProxyAPI)";
+const CLI_MODEL_PATH: [&str; 4] = ["customModelsConfig", "customModels", CLI_MODEL_LABEL, "modelName"];
 
 pub(crate) fn antigravity_config_paths(_client: AgentClient, home: &Path) -> Vec<PathBuf> {
     let directory = home.join(".gemini/antigravity-cli");
@@ -15,11 +16,16 @@ pub(crate) fn antigravity_config_paths(_client: AgentClient, home: &Path) -> Vec
     ]
 }
 
-pub(crate) fn find_antigravity_cli(home: &Path) -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    let native = agent_configuration_environment("LOCALAPPDATA")
+#[cfg(windows)]
+fn native_agy(home: &Path) -> PathBuf {
+    agent_configuration_environment("LOCALAPPDATA")
         .unwrap_or_else(|| home.join("AppData/Local"))
-        .join("agy/bin/agy.exe");
+        .join("agy/bin/agy.exe")
+}
+
+pub(crate) fn find_antigravity_cli(home: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let native = native_agy(home);
     #[cfg(not(target_os = "windows"))]
     let native = home.join(".local/bin/agy");
     if agent_cli_executable(&native) {
@@ -68,12 +74,7 @@ pub(crate) fn build_antigravity_config(
         root["apiKey"] = json!(api_key);
         root["model"] = json!(model);
     } else {
-        let entry = object_at(
-            &mut root,
-            &["customModelsConfig", "customModels", CLI_MODEL_LABEL],
-        )?;
-        entry["modelName"] = json!(model);
-        root["modelProvider"] = json!("gemini");
+        object_at(&mut root, &CLI_MODEL_PATH[..3])?["modelName"] = json!(model);
     }
     render(path, &root)
 }
@@ -86,18 +87,33 @@ pub(crate) fn build_antigravity_updates(
     model: &str,
     template: bool,
 ) -> Result<Vec<AgentFileUpdate>, String> {
-    antigravity_config_paths(client, home)
-        .into_iter()
-        .map(|path| {
-            let before = if template {
-                None
+    let paths = antigravity_config_paths(client, home);
+    let mut inputs = if template {
+        paths.iter().map(|path| (path.clone(), None)).collect()
+    } else {
+        config_images(&paths)?
+    };
+    // Older versions forced Gemini on every agy invocation. Recover the user's
+    // provider, including an intentionally configured Gemini provider, on reapply.
+    if !template && antigravity_has_marker(client, &paths)? {
+        let settings = parse(&paths[0], text(inputs[0].1.as_deref())?)?;
+        if settings["modelProvider"] == "gemini" && field(&settings, &CLI_MODEL_PATH).is_some() {
+            if let Some(original) = prepare_recorded_integration_restore(client, &paths, &inputs)? {
+                inputs[0].1 = original[0].1.clone();
             } else {
-                read_optional_text(&path)?
-            };
+                let mut settings = settings;
+                replace_field(&mut settings, &["modelProvider"], None);
+                inputs[0].1 = Some(render(&paths[0], &settings)?.into_bytes());
+            }
+        }
+    }
+    inputs
+        .into_iter()
+        .map(|(path, before)| {
             let after = build_antigravity_config(
                 client,
                 &path,
-                before.as_deref(),
+                text(before.as_deref())?,
                 origin,
                 api_key,
                 model,
@@ -117,15 +133,7 @@ fn managed_fields(_client: AgentClient, path: &Path) -> Vec<Vec<&'static str>> {
             .map(|k| vec![k])
             .collect()
     } else {
-        vec![
-            vec!["modelProvider"],
-            vec![
-                "customModelsConfig",
-                "customModels",
-                CLI_MODEL_LABEL,
-                "modelName",
-            ],
-        ]
+        vec![vec!["modelProvider"], CLI_MODEL_PATH.to_vec()]
     }
 }
 
@@ -199,18 +207,7 @@ pub(crate) fn inspect_antigravity_config(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let configured = model.is_some()
-        && settings.get("modelProvider").and_then(Value::as_str) == Some("gemini")
-        && field(
-            &settings,
-            &[
-                "customModelsConfig",
-                "customModels",
-                CLI_MODEL_LABEL,
-                "modelName",
-            ],
-        )
-        .and_then(Value::as_str)
-            == model.as_deref()
+        && field(&settings, &CLI_MODEL_PATH).and_then(Value::as_str) == model.as_deref()
         && connection.get("provider").and_then(Value::as_str)
             == Some(MANAGED_AGENT_PROVIDER_ID)
         && connection.get("baseUrl").and_then(Value::as_str).is_some_and(|url| tool_base_url_matches(url, &origin, "antigravity-cli"))
@@ -241,13 +238,58 @@ pub(crate) fn antigravity_cli_helper_arguments(home: &Path) -> Vec<String> {
     vec!["--cpa-antigravity-cli".into(), path_to_string(home)]
 }
 
+// Keep the launcher out of backups: it depends on the local desktop installation,
+// not on the saved model or key. The configuration transaction owns its rollback.
+#[cfg(windows)]
+pub(crate) fn stage_agyp_launcher(previous: &mut Images, target: &mut Images) -> Result<(), String> {
+    const HEADER: &str = "@rem java-llm-proxy agyp\n@echo off\nsetlocal DisableDelayedExpansion\n\"";
+    const ARGS: &str = "\" --cpa-antigravity-cli \"%USERPROFILE%\" %*\n";
+    let [(settings, _), (connection_path, bytes)] = target.as_slice() else {
+        return Err("Invalid Antigravity configuration paths".into());
+    };
+    let home = settings.ancestors().nth(3).ok_or("Invalid Antigravity settings path")?;
+    let native = native_agy(home);
+    let path = native.with_file_name("agyp.cmd");
+    let old = read_agent_bytes(&path)?;
+    let connection = parse(connection_path, text(bytes.as_deref())?)?;
+    let enabled = native.is_file() && connection["provider"] == MANAGED_AGENT_PROVIDER_ID;
+    if let Some(bytes) = &old {
+        let script = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        let owned = script.strip_prefix(HEADER)
+            .and_then(|s| s.strip_suffix(ARGS))
+            .is_some_and(|exe| !exe.contains(['\r', '\n', '"']));
+        if !owned {
+            if enabled {
+                return Err(format!("Existing agyp.cmd is not managed by CPA: {}", path.display()));
+            }
+            return Ok(());
+        }
+    }
+    let next = if enabled {
+        let exe = env::current_exe().map_err(|_| "Unable to locate CPA launch adapter")?;
+        let exe = path_to_string(&exe).replace('%', "%%");
+        Some(format!("{HEADER}{exe}{ARGS}").replace('\n', "\r\n").into_bytes())
+    } else {
+        None
+    };
+    previous.push((path.clone(), old));
+    target.push((path, next));
+    Ok(())
+}
+
 pub(crate) fn antigravity_helper_requested(args: &[std::ffi::OsString]) -> bool {
     args.get(1).is_some_and(|a| a == "--cpa-antigravity-cli")
 }
 
 fn antigravity_helper_command(args: &[std::ffi::OsString]) -> Result<Command, String> {
-    if !args.get(1).is_some_and(|a| a == "--cpa-antigravity-cli") {
+    if !antigravity_helper_requested(args) {
         return Err("Unknown Antigravity launch argument".into());
+    }
+    if args.iter().skip(3).any(|arg| matches!(
+        arg.to_string_lossy().split('=').next(),
+        Some("--settings" | "--gemini_dir" | "--model")
+    )) {
+        return Err("agyp manages --settings, --gemini_dir and --model. Use agy for custom settings".into());
     }
     let home = args
         .get(2)
@@ -274,25 +316,14 @@ fn antigravity_helper_command(args: &[std::ffi::OsString]) -> Result<Command, St
         .filter(|s| !s.trim().is_empty())
         .ok_or("Antigravity CLI model is missing")?;
     let settings = parse(&paths[0], read_optional_text(&paths[0])?.as_deref())?;
-    if settings.get("modelProvider").and_then(Value::as_str) != Some("gemini")
-        || field(
-            &settings,
-            &[
-                "customModelsConfig",
-                "customModels",
-                CLI_MODEL_LABEL,
-                "modelName",
-            ],
-        )
-        .and_then(Value::as_str)
-            != Some(model)
-    {
+    if field(&settings, &CLI_MODEL_PATH).and_then(Value::as_str) != Some(model) {
         return Err("Antigravity CLI configuration has changed. Apply the configuration again".into());
     }
     let executable = find_antigravity_cli(&home).ok_or("Antigravity CLI not found")?;
     let mut command = Command::new(executable);
     command
         .arg(format!("--gemini_dir={}", home.join(".gemini").display()))
+        .arg(r#"--settings={"modelProvider":"gemini"}"#)
         .arg(format!("--model={CLI_MODEL_LABEL}"))
         .args(args.iter().skip(3))
         .env("GEMINI_API_KEY", key)
@@ -302,13 +333,26 @@ fn antigravity_helper_command(args: &[std::ffi::OsString]) -> Result<Command, St
 }
 
 pub(crate) fn run_antigravity_helper(args: &[std::ffi::OsString]) -> Result<i32, String> {
-    let mut command = antigravity_helper_command(args)?;
-    #[cfg(target_os = "windows")]
-    {
-        unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(u32::MAX);
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::{
+            Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE},
+            System::Console::{AttachConsole, GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+        };
+        // AttachConsole can replace cmd.exe's redirected streams with console handles.
+        let streams = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
+            let handle = GetStdHandle(id);
+            (id, handle, GetFileType(handle))
+        });
+        if AttachConsole(u32::MAX) != 0 {
+            for (id, handle, kind) in streams {
+                if matches!(kind, FILE_TYPE_DISK | FILE_TYPE_PIPE) {
+                    SetStdHandle(id, handle);
+                }
+            }
         }
     }
+    let mut command = antigravity_helper_command(args)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

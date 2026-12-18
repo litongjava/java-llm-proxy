@@ -22,21 +22,10 @@ impl Home {
     fn apply(&self, client: AgentClient, model: &str) {
         let paths = config_paths(client.id(), &self.0).unwrap();
         let before = config_images(&paths).unwrap();
-        let updates = paths
-            .iter()
-            .map(|path| AgentFileUpdate {
-                path: path.clone(),
-                after: build_antigravity_config(
-                    client,
-                    path,
-                    read_optional_text(path).unwrap().as_deref(),
-                    "http://127.0.0.1:8317",
-                    "test-key",
-                    model,
-                )
-                .unwrap(),
-            })
-            .collect::<Vec<_>>();
+        let updates = build_antigravity_updates(
+            client, &self.0, "http://127.0.0.1:8317", "test-key", model, false,
+        )
+        .unwrap();
         config_updates(
             client.id(),
             &self.0,
@@ -95,6 +84,8 @@ fn antigravity_updates_and_disable_preserve_external_settings() {
     });
     home.save(&paths[0], &original);
     home.apply(client, "model-one");
+    let settings = parse(&paths[0], read_optional_text(&paths[0]).unwrap().as_deref()).unwrap();
+    assert_eq!(settings["modelProvider"], "original");
     let applied = config_images(&paths).unwrap();
     home.apply(client, "model-one");
     assert_eq!(config_images(&paths).unwrap(), applied);
@@ -120,6 +111,39 @@ fn antigravity_updates_and_disable_preserve_external_settings() {
     assert_eq!(restored, expected);
     assert!(!paths[1].exists());
     assert!(!antigravity_has_marker(client, &paths).unwrap());
+}
+
+#[test]
+fn antigravity_reapply_restores_provider_from_before_legacy_takeover() {
+    let client = AgentClient::AntigravityCli;
+    for provider in [None, Some("gemini"), Some("original")] {
+        let home = Home::new();
+        let paths = config_paths(client.id(), &home.0).unwrap();
+        let mut original = json!({"model": "native"});
+        if let Some(value) = provider {
+            original["modelProvider"] = json!(value);
+        }
+        home.save(&paths[0], &original);
+        let before = config_images(&paths).unwrap();
+        let mut legacy = build_antigravity_updates(
+            client, &home.0, "http://127.0.0.1:8317", "test-key", "old", false,
+        ).unwrap();
+        let mut settings = parse(&paths[0], Some(&legacy[0].after)).unwrap();
+        settings["modelProvider"] = json!("gemini");
+        legacy[0].after = settings.to_string();
+        config_updates(client.id(), &home.0, &before, &legacy, "update", None, None).unwrap();
+        settings["colorScheme"] = json!("dark");
+        home.save(&paths[0], &settings);
+
+        home.apply(client, "new");
+        let current = parse(&paths[0], read_optional_text(&paths[0]).unwrap().as_deref()).unwrap();
+        assert_eq!(current.get("modelProvider"), original.get("modelProvider"));
+        assert_eq!(current["model"], "native");
+        assert_eq!(current["colorScheme"], "dark");
+        clear_agent_managed_configuration(client, &home.0, 8317).unwrap();
+        original["colorScheme"] = json!("dark");
+        assert_eq!(parse(&paths[0], read_optional_text(&paths[0]).unwrap().as_deref()).unwrap(), original);
+    }
 }
 
 #[test]
@@ -172,6 +196,9 @@ fn antigravity_cli_template_covers_settings_and_credentials() {
     })
     .unwrap();
     assert_eq!(updates.len(), 2);
+    let settings = parse(&updates[0].path, Some(&updates[0].after)).unwrap();
+    assert!(settings.get("modelProvider").is_none());
+    assert!(settings.get("apiKey").is_none());
     let paths = config_paths("antigravity-cli", &home.0).unwrap();
     prepare_config_updates(
         "antigravity-cli",
@@ -181,6 +208,37 @@ fn antigravity_cli_template_covers_settings_and_credentials() {
         true,
     )
     .unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn agyp_launcher_tracks_takeover_without_replacing_user_commands() {
+    let home = Home::new();
+    let client = AgentClient::AntigravityCli;
+    let native = native_agy(&home.0);
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    fs::write(&native, b"original agy").unwrap();
+    let launcher = native.with_file_name("agyp.cmd");
+    home.apply(client, "model-one");
+    let script = fs::read_to_string(&launcher).unwrap();
+    assert!(script.contains(r#"--cpa-antigravity-cli "%USERPROFILE%" %*"#));
+    assert!(!script.contains("test-key"));
+    fs::write(&launcher, script.replace("\r\n", "\n")).unwrap();
+    home.apply(client, "model-two");
+    assert_eq!(fs::read_to_string(&launcher).unwrap(), script);
+    clear_agent_managed_configuration(client, &home.0, 8317).unwrap();
+    assert!(!launcher.exists());
+    assert_eq!(fs::read(&native).unwrap(), b"original agy");
+
+    fs::write(&launcher, b"user command").unwrap();
+    let paths = config_paths(client.id(), &home.0).unwrap();
+    let before = config_images(&paths).unwrap();
+    let updates = build_antigravity_updates(
+        client, &home.0, "http://127.0.0.1:8317", "test-key", "model", false,
+    ).unwrap();
+    assert!(config_updates(client.id(), &home.0, &before, &updates, "update", None, None).is_err());
+    assert_eq!(config_images(&paths).unwrap(), before);
+    assert_eq!(fs::read(&launcher).unwrap(), b"user command");
 }
 
 #[test]
@@ -209,6 +267,7 @@ fn antigravity_cli_helper_uses_managed_credentials_and_model() {
                 "--gemini_dir={}",
                 home.0.join(".gemini").display()
             )),
+            std::ffi::OsStr::new(r#"--settings={"modelProvider":"gemini"}"#),
             std::ffi::OsStr::new(&format!("--model={CLI_MODEL_LABEL}")),
             std::ffi::OsStr::new("--print=hello"),
         ]
@@ -225,6 +284,11 @@ fn antigravity_cli_helper_uses_managed_credentials_and_model() {
         Some(std::ffi::OsStr::new("http://127.0.0.1:8317"))
     );
     assert_eq!(variables[std::ffi::OsStr::new("GOOGLE_API_KEY")], None);
+    for arg in ["--model=x", "--settings", "--gemini_dir=other"] {
+        let mut overridden = args.clone();
+        overridden[3] = arg.into();
+        assert!(antigravity_helper_command(&overridden).is_err());
+    }
     let paths = antigravity_config_paths(AgentClient::AntigravityCli, &home.0);
     let valid = fs::read_to_string(&paths[1]).unwrap();
     for key in ["apiKey", "baseUrl", "model", "provider"] {
