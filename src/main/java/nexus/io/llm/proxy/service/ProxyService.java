@@ -47,10 +47,14 @@ public class ProxyService {
       .build();
 
   static RequestBody jsonBody(String text) {
+    return jsonBody(text, JSON_UTF8);
+  }
+
+  private static RequestBody jsonBody(String text, MediaType type) {
     return new RequestBody() {
       private long length = -1;
 
-      @Override public MediaType contentType() { return JSON_UTF8; }
+      @Override public MediaType contentType() { return type; }
 
       @Override public long contentLength() {
         if (length < 0) length = Utf8Utils.length(text);
@@ -207,12 +211,7 @@ public class ProxyService {
       url += "?alt=sse";
     }
     url = oauthTransport.url(provider, url, endpoint, record.stream);
-    Request.Builder builder = new Request.Builder().url(url)
-        .post(jsonBody(upstreamBody));
-    if (KimiTransportService.supports(provider)) {
-      builder.header("Accept", record.stream ? "text/event-stream" : "application/json");
-    }
-    headers(request, before.request().headers(), builder, provider);
+    Request.Builder builder = generationRequest(request, before.request().headers(), provider, url, upstreamBody, record.stream);
     oauthTransport.httpHeaders(provider, builder);
     PluginHookService.Prepared prepared = hooks.request(builder.build(), upstreamBody, record, provider);
     String executedPayload;
@@ -257,10 +256,14 @@ public class ProxyService {
           : Aop.get(PluginService.class).provider(provider.upstreamType, true);
       ManagementHttpService transport = Aop.get(ManagementHttpService.class);
       String proxyUrl = proxyUrl(provider);
-      OkHttpClient outbound = UpstreamLifecycle.client(
-          proxyUrl.isBlank() ? client
-              : transport.client(proxyUrl, 0).newBuilder().readTimeout(0, TimeUnit.SECONDS).build(),
-          request.getChannelContext(), record.id);
+      OkHttpClient base = proxyUrl.isBlank() ? client
+          : transport.client(proxyUrl, 0).newBuilder().readTimeout(0, TimeUnit.SECONDS).build();
+      if (AntigravityTransportService.supports(provider)) {
+        // OkHttp adds Connection: Keep-Alive after application interceptors run.
+        base = base.newBuilder().addNetworkInterceptor(chain ->
+            chain.proceed(chain.request().newBuilder().removeHeader("Connection").build())).build();
+      }
+      OkHttpClient outbound = UpstreamLifecycle.client(base, request.getChannelContext(), record.id);
       Response rawResponse = prepared.terminated() != null ? prepared.terminated()
           : Aop.get(RequestRetryService.class).execute(provider, () -> "devin".equals(provider.upstreamType)
               ? Aop.get(DevinTransportService.class).execute(outbound, signedRequest, selection.model(), record.stream)
@@ -546,9 +549,24 @@ public class ProxyService {
     return payload;
   }
 
+  static Request.Builder generationRequest(HttpRequest request, Headers client, Provider provider, String url,
+      String body, boolean stream) {
+    Request.Builder builder = new Request.Builder().url(url);
+    if (KimiTransportService.supports(provider)) {
+      builder.header("Accept", stream ? "text/event-stream" : "application/json");
+    }
+    headers(request, client, builder, provider);
+    // OkHttp replaces Content-Type with the body's type, even if a header is already set.
+    MediaType type = AntigravityTransportService.supports(provider)
+        ? MediaType.get(builder.build().header("Content-Type")) : JSON_UTF8;
+    return builder.post(jsonBody(body, type));
+  }
+
   static void headers(HttpRequest request, Headers headers, Request.Builder builder, Provider provider) {
     boolean kimi = KimiTransportService.supports(provider);
-    headers.forEach(header -> {
+    if (AntigravityTransportService.supports(provider)) {
+      AntigravityTransportService.headers(provider, headers, builder);
+    } else headers.forEach(header -> {
       String name = header.getFirst();
       if (kimi && KimiTransportService.skipClientHeader(name, provider.protocol)) { return; }
       if (!HeaderService.transport(name) && !HeaderService.secret(name) && !name.equalsIgnoreCase(ResponsesWebSocketSupport.FALLBACK_HEADER)

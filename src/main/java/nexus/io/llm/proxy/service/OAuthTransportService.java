@@ -128,9 +128,6 @@ public class OAuthTransportService {
           .header("X-Msh-Version", version).header("X-Msh-Device-Name", EnvUtils.get("HOSTNAME", EnvUtils.get("COMPUTERNAME", "llm-proxy")))
           .header("X-Msh-Device-Model", PluginService.os() + " " + PluginService.arch())
           .header("X-Msh-Device-Id", ProxyJson.text(provider.metadata, "device_id", provider.id));
-    } else if ("antigravity".equals(provider.upstreamType)) {
-      request.header("User-Agent", EnvUtils.get("proxy.oauth.antigravity.user-agent", "antigravity/hub/2.9.1 darwin/arm64 google-api-nodejs-client/10.3.0"))
-          .header("X-Goog-Api-Client", "gl-node/22.21.1");
     }
   }
   public void httpHeaders(Provider provider, Request.Builder request) {

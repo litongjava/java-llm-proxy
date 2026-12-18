@@ -297,6 +297,7 @@ public class CredentialService {
 
   public String accessToken(Kv credential) {
     for (String name : List.of("access_token", "api_key", "token", "id_token", "cookie")) {
+      if ("api_key".equals(name) && "antigravity".equals(credential.get("type"))) { continue; }
       Object value = credential.get(name);
       if (value instanceof String text && !text.isBlank()) {
         return text;
