@@ -100,6 +100,11 @@ public class ModelCatalogService {
     if (Aop.get(NativeChannelService.class).supports(provider)) {
       return Aop.get(NativeChannelService.class).models(provider, null);
     }
+    if ("antigravity".equals(provider) && credential != null) {
+      List<Kv> discovered = Aop.get(AntigravityModelService.class).models(name, credential);
+      // An explicitly empty Google catalog must not re-enable the static models.
+      if (discovered != null) { return discovered; }
+    }
     if ("codex".equals(provider) && credential != null) {
       List<Kv> discovered = Aop.get(CodexModelService.class).models(name, credential);
       if (!discovered.isEmpty()) {

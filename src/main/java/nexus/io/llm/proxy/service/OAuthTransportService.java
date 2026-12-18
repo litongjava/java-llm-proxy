@@ -29,6 +29,10 @@ import okio.Okio;
 
 public class OAuthTransportService {
   public Kv payload(Provider provider, Kv body, String model, String endpoint) {
+    return payload(provider, body, model, endpoint, null);
+  }
+
+  Kv payload(Provider provider, Kv body, String model, String endpoint, String session) {
     if (!"oauth".equals(provider.authType)) { return body; }
     if (KimiTransportService.supports(provider)) {
       return body.set("model", KimiTransportService.upstreamModel(ProxyJson.text(body, "model", model)));
@@ -79,8 +83,12 @@ public class OAuthTransportService {
         body.set("input", sanitized);
       }
     } else if ("antigravity".equals(provider.upstreamType)) {
+      body = ProxyJson.object(body);
       body.remove("model");
       body.remove("stream");
+      if (":generateContent".equals(endpoint) || ":streamGenerateContent".equals(endpoint)) {
+        AntigravityTransportService.applySession(provider, body, session);
+      }
       return Kv.create().set("project", provider.metadata.get("project_id")).set("model", model).set("request", body)
           .set("requestType", "agent").set("userAgent", "antigravity").set("requestId", "agent-" + SnowflakeIdUtils.id());
     }

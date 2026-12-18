@@ -195,7 +195,7 @@ public class ProxyService {
       record.requestBody = request.getBodyString();
     }
     OAuthTransportService oauthTransport = Aop.get(OAuthTransportService.class);
-    Kv outboundPayload = adapt(request, payload, settings, selection, provider, record, endpoint, retry.tool);
+    Kv outboundPayload = adapt(request, payload, settings, selection, provider, record, endpoint, retry.tool, session);
     boolean openCodeGo = OpenCodeGoService.supports(provider, endpoint);
     boolean codexCompaction = CodexCompactionService.supports(provider, endpoint);
     Object compactInput = codexCompaction ? outboundPayload.get("input") : null;
@@ -504,8 +504,12 @@ public class ProxyService {
   }
 
   static String session(HttpRequest request, Kv payload) {
+    String kind = request.getHeader("x-dcl-request-kind");
+    // Auxiliary calls and operators can report the parent session for observability.
+    boolean mainTurn = (kind == null || kind.isBlank() || "turn".equalsIgnoreCase(kind))
+        && !"operator".equalsIgnoreCase(request.getHeader("x-dcl-role"));
     return firstNonBlank(request.getHeader("x-session-id"), request.getHeader("session_id"),
-        ProxyJson.object(payload.get("metadata")).getStr("session_id"));
+        ProxyJson.object(payload.get("metadata")).getStr("session_id"), mainTurn ? request.getHeader("x-dcl-session-id") : null);
   }
 
   static String issuerSession(HttpRequest request, String session) {
@@ -525,7 +529,7 @@ public class ProxyService {
   }
 
   static Kv adapt(HttpRequest request, Kv payload, ProxySettings settings, SettingsService.Selection selection,
-      Provider provider, RequestRecord record, String endpoint, String tool) throws Exception {
+      Provider provider, RequestRecord record, String endpoint, String tool, String session) throws Exception {
     String target = provider.upstreamType == null ? provider.protocol : provider.upstreamType;
     if (!"gemini".equals(provider.protocol)) { payload.set("model", selection.model()); }
     if (selection.reasoningEffort() != null && !selection.reasoningEffort().isBlank()) {
@@ -543,7 +547,7 @@ public class ProxyService {
     }
     payload = Aop.get(PluginHookService.class).thinking(payload, provider, selection.model());
     if (!"websocket".equals(record.transport) || !ResponsesWebSocketSupport.codexAccount(provider)) {
-      payload = Aop.get(OAuthTransportService.class).payload(provider, payload, selection.model(), endpoint);
+      payload = Aop.get(OAuthTransportService.class).payload(provider, payload, selection.model(), endpoint, session);
     }
     if (OpenCodeGoService.supports(provider, endpoint)) { OpenCodeGoService.prepareTools(payload); }
     return payload;

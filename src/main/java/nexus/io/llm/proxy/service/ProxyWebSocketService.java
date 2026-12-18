@@ -467,7 +467,7 @@ public class ProxyWebSocketService {
           issuers.filter(outgoing, "responses", issuerSession, provider, model);
         }
         outgoing = Aop.get(PluginHookService.class).transformRequest(outgoing, "responses", "responses", model, true);
-        outgoing = ProxyService.adapt(request, outgoing, settings, selection, provider, record, "/responses", tool);
+        outgoing = ProxyService.adapt(request, outgoing, settings, selection, provider, record, "/responses", tool, sessionId);
         if (!codex) { outgoing.remove("stream"); }
         // A payload rule must never turn a delta into a standalone request.
         if (previous != null) { outgoing.set("previous_response_id", previous); }

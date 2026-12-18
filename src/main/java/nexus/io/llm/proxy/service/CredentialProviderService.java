@@ -63,7 +63,7 @@ public class CredentialProviderService {
           case "xai" -> "https://cli-chat-proxy.grok.com/v1";
           case "meta" -> "https://api.meta.ai/v1";
           // Generation uses the daily endpoint; project discovery keeps its control endpoint.
-          case "antigravity" -> "https://daily-cloudcode-pa.googleapis.com/v1internal";
+          case "antigravity" -> AntigravityTransportService.BASE_URL;
           case "vertex" -> "https://" + ProxyJson.text(credential, "location", "us-central1") + "-aiplatform.googleapis.com/v1/projects/"
               + credential.getStr("project_id") + "/locations/" + ProxyJson.text(credential, "location", "us-central1") + "/publishers/google/models";
           case "cline" -> "https://api.cline.bot/api/v1";
