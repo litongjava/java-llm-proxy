@@ -1,5 +1,6 @@
 import { javaProxyText } from '../i18n/javaProxy';
 import { OAuthCallbackForward } from '../components/OAuthCallbackForward';
+import { OAuthSignInLink } from '../components/OAuthSignInLink';
 import { Notice } from '../components/Notice';
 import { getOAuthStatus, startOAuthLogin, openOAuthUrl, submitOAuthCallback, listOAuthBrowsers } from '../services/oauth';
 import type { OAuthBrowserOption } from '../services/oauth';
@@ -10,7 +11,6 @@ import {
   CircleAlert,
   CircleCheck,
   Copy,
-  ExternalLink,
   FileKey,
   Info,
   LoaderCircle,
@@ -466,16 +466,6 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
     }
   };
 
-  const copyAuthUrl = async (url?: string) => {
-    if (!url) return;
-    try {
-      await navigator.clipboard.writeText(url);
-      showNotice({ key: 'oauth.linkCopied' }, 'success');
-    } catch {
-      showNotice({ key: 'oauth.linkCopyFailed' }, 'error');
-    }
-  };
-
   const copyDeviceCode = async (code?: string) => {
     if (!code) return;
     try {
@@ -658,16 +648,7 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
                     {state.flow === 'qr' ? <div style={{ background: 'white', padding: 16, width: 'fit-content', margin: '8px auto' }}>
                       <QRCodeSVG value={state.url} size={192} title={javaProxyText('wechatScan', locale)} />
                     </div> : null}
-                    <div className="oauth-auth-url-label">{t('oauth.authorizationLink')}</div>
-                    <div className="oauth-auth-url-value" title={state.url}>{state.url}</div>
-                    <div className="oauth-auth-url-actions">
-                      <button type="button" className="secondary-button compact-button" onClick={() => void copyAuthUrl(state.url)}>
-                        <Copy size={15} aria-hidden="true" />{t('oauth.copyLink')}
-                      </button>
-                      <button type="button" className="secondary-button compact-button" onClick={() => void openAuthUrl(state.url)}>
-                        <ExternalLink size={15} aria-hidden="true" />{t('oauth.openLink')}
-                      </button>
-                    </div>
+                    <OAuthSignInLink url={state.url} onOpen={openAuthUrl} showNotice={showNotice} />
                     {state.userCode ? (
                       <div className="oauth-device-code-box">
                         <div className="oauth-auth-url-label">{t('oauth.deviceCodeLabel')}</div>

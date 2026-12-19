@@ -635,7 +635,7 @@ export const en: Record<MessageKey, string> = {
   'oauth.openFailedDetail': 'The sign-in link is ready, but the browser could not be opened: {error}',
   'oauth.openFailed': 'The sign-in link is ready, but the browser could not be opened. Open it manually.',
   'oauth.linkCopied': 'Sign-in link copied',
-  'oauth.linkCopyFailed': 'Failed to copy the sign-in link',
+  'oauth.linkCopyFailed': 'Automatic copy was blocked. Press Ctrl+C or ⌘C to copy the selected sign-in link.',
   'oauth.pasteCallback': 'Paste the callback URL',
   'oauth.pasteXaiCallback': 'Paste the code or callback URL returned by xAI',
   'oauth.invalidCallback': 'The callback is invalid',

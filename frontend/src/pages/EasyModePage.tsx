@@ -1,4 +1,5 @@
 import { Checkbox } from '../components/Checkbox';
+import { OAuthSignInLink } from '../components/OAuthSignInLink';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { getOAuthStatus, startOAuthLogin, openOAuthUrl } from '../services/oauth';
 import { ThemeSelector } from '../components/ThemeSelector';
@@ -16,7 +17,6 @@ import {
   Copy,
   Check,
   ChevronDown,
-  ExternalLink,
   Languages,
   LoaderCircle,
   Monitor,
@@ -373,15 +373,6 @@ export function EasyModePage({
       showOAuthNotice({ key: "oauth.deviceCodeCopied" }, "success");
     } catch {
       showOAuthNotice({ key: "oauth.deviceCodeCopyFailed" }, "error");
-    }
-  };
-
-  const copyAuthorizationUrl = async (url: string) => {
-    try {
-      await navigator.clipboard.writeText(url);
-      showOAuthNotice({ key: "oauth.linkCopied" }, "success");
-    } catch {
-      showOAuthNotice({ key: "oauth.linkCopyFailed" }, "error");
     }
   };
 
@@ -922,16 +913,7 @@ export function EasyModePage({
                         <div className="simple-mode-oauth-authorization">
                           {provider.id === "meta" ? <p className="oauth-hint">{t("oauth.metaHint")}</p> : null}
                           <div className="oauth-auth-url-box surface-sunken">
-                            <div className="oauth-auth-url-label">{t("oauth.authorizationLink")}</div>
-                            <div className="oauth-auth-url-value" title={oauthAuthorization.url}>{oauthAuthorization.url}</div>
-                            <div className="oauth-auth-url-actions">
-                              <button type="button" className="secondary-button compact-button" onClick={() => void copyAuthorizationUrl(oauthAuthorization.url)}>
-                                <Copy size={14} aria-hidden="true" />{t("oauth.copyLink")}
-                              </button>
-                              <button type="button" className="secondary-button compact-button" onClick={() => void openAuthorizationUrl(oauthAuthorization.url)}>
-                                <ExternalLink size={14} aria-hidden="true" />{t("oauth.openLink")}
-                              </button>
-                            </div>
+                            <OAuthSignInLink url={oauthAuthorization.url} onOpen={openAuthorizationUrl} showNotice={showOAuthNotice} iconSize={14} />
                           </div>
                           {oauthDeviceCode?.provider === provider.id ? (
                             <div className="simple-mode-device-code">

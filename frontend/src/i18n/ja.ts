@@ -652,7 +652,7 @@ export const jaOverrides = {
   'oauth.openFailedDetail': 'ログインリンクを取得しましたが、ブラウザーを自動で開けませんでした：{error}',
   'oauth.openFailed': 'ログインリンクを取得しましたが、ブラウザーを自動で開けませんでした。手動で開いてください',
   'oauth.linkCopied': 'ログインリンクをコピーしました',
-  'oauth.linkCopyFailed': 'ログインリンクをコピーできませんでした',
+  'oauth.linkCopyFailed': '自動コピーがブロックされました。Ctrl+C または ⌘C で選択中のログインリンクをコピーしてください。',
   'oauth.pasteCallback': 'コールバック URL を貼り付けてください',
   'oauth.pasteXaiCallback': 'xAI から返された code またはコールバック URL を貼り付けてください',
   'oauth.invalidCallback': 'コールバック内容が無効です',

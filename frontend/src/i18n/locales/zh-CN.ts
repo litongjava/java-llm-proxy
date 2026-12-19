@@ -620,7 +620,7 @@ export const zhCN = {
   'oauth.openFailedDetail': '已获取登录链接，但自动打开浏览器失败：{error}',
   'oauth.openFailed': '已获取登录链接，但自动打开浏览器失败，请手动打开',
   'oauth.linkCopied': '登录链接已复制',
-  'oauth.linkCopyFailed': '复制登录链接失败',
+  'oauth.linkCopyFailed': '浏览器阻止了自动复制。按 Ctrl+C 或 ⌘C 复制选中的登录链接。',
   'oauth.pasteCallback': '请粘贴回调 URL',
   'oauth.pasteXaiCallback': '请粘贴 xAI 返回的 code 或回调 URL',
   'oauth.invalidCallback': '回调内容无效',
