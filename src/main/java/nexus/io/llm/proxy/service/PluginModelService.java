@@ -57,7 +57,7 @@ public class PluginModelService {
     if (streaming && "gemini".equals(provider.protocol) && !url.contains("alt=sse")) { url += (url.contains("?") ? "&" : "?") + "alt=sse"; }
     Request.Builder builder = new Request.Builder().url(url).post(RequestBody.create(body, MediaType.get("application/json")));
     ProxyJson.object(input.get("headers")).forEach((key, values) -> {
-      if (!HeaderService.transport(key.toString()) && !HeaderService.secret(key.toString())) {
+      if (!HeaderService.transport(key.toString()) && !HeaderService.edge(key.toString()) && !HeaderService.secret(key.toString())) {
         for (Object value : ProxyJson.list(values)) { builder.addHeader(key.toString(), value.toString()); }
       }
     });

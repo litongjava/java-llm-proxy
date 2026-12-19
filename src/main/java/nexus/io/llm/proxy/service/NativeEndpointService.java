@@ -70,7 +70,7 @@ public class NativeEndpointService {
     if (query != null && !query.isBlank()) { url.encodedQuery(query).removeAllQueryParameters("key"); }
     Request.Builder outbound = new Request.Builder().url(url.build());
     request.getHeaders().forEach((name, value) -> {
-      if (!HeaderService.transport(name) && !HeaderService.secret(name) && !name.equalsIgnoreCase("content-type") && !name.equalsIgnoreCase("accept-encoding")) { outbound.header(name, value); }
+      if (!HeaderService.transport(name) && !HeaderService.edge(name) && !HeaderService.secret(name) && !name.equalsIgnoreCase("content-type") && !name.equalsIgnoreCase("accept-encoding")) { outbound.header(name, value); }
     });
     RequestBody body = null;
     if (!"GET".equals(method) && !"HEAD".equals(method)) {

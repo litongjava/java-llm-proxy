@@ -573,7 +573,7 @@ public class ProxyService {
     } else headers.forEach(header -> {
       String name = header.getFirst();
       if (kimi && KimiTransportService.skipClientHeader(name, provider.protocol)) { return; }
-      if (!HeaderService.transport(name) && !HeaderService.secret(name) && !name.equalsIgnoreCase(ResponsesWebSocketSupport.FALLBACK_HEADER)
+      if (!HeaderService.transport(name) && !HeaderService.edge(name) && !HeaderService.secret(name) && !name.equalsIgnoreCase(ResponsesWebSocketSupport.FALLBACK_HEADER)
           && !name.equalsIgnoreCase("accept-encoding")
           && !name.equalsIgnoreCase("origin") && !name.equalsIgnoreCase("referer")) {
         builder.header(name, header.getSecond());

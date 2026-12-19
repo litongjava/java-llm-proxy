@@ -8,6 +8,8 @@ import com.jfinal.kit.Kv;
 public final class HeaderService {
   private static final Set<String> HOP = Set.of("connection", "keep-alive", "proxy-authenticate",
       "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length", "content-encoding");
+  private static final Set<String> EDGE = Set.of("cdn-loop", "forwarded", "via", "x-real-ip", "x-client-ip",
+      "true-client-ip");
   private HeaderService() { }
 
   public static void captureClientContext(nexus.io.llm.proxy.model.RequestRecord record) {
@@ -47,6 +49,15 @@ public final class HeaderService {
 
   public static boolean transport(String name) {
     return HOP.contains(name.toLowerCase(Locale.ROOT));
+  }
+
+  /**
+   * Added by a CDN or reverse proxy in front of this service. They describe the hop to us, not the request,
+   * and an upstream behind Cloudflare answers 403 when it receives another zone's copies.
+   */
+  public static boolean edge(String name) {
+    String lower = name.toLowerCase(Locale.ROOT);
+    return lower.startsWith("cf-") || lower.startsWith("x-forwarded-") || EDGE.contains(lower);
   }
 
   public static boolean secret(String name) {
