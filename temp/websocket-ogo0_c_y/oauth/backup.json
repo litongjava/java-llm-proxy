@@ -1,0 +1,1 @@
+{"type": "codex", "access_token": "fake-backup", "account_id": "account-backup", "models": ["pool429", "pool503", "retry-event", "partial", "pinned"], "refresh_token": "fake-refresh", "priority": 0, "base_url": "http://127.0.0.1:34327/backup"}

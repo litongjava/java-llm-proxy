@@ -59,8 +59,10 @@ public class ProtocolFormatService {
     }
     appendSection(prompt, "TOOLS", request.get("tools"));
     StringBuilder response = new StringBuilder();
+    // A completed stream is stored as one JSON response.
+    boolean stream = record.stream && record.responseBody != null && !record.responseBody.stripLeading().startsWith("{");
     for (Kv event : events(record.responseBody)) {
-      appendResponse(response, event, record.stream);
+      appendResponse(response, event, stream);
     }
     if (response.isEmpty() && record.responseBody != null) {
       response.append(record.responseBody);

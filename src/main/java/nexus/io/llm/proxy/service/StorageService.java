@@ -253,6 +253,7 @@ public class StorageService implements AutoCloseable {
 
   private void saveRecord(RequestRecord record, Integer retentionDays, LogService errors) {
     HeaderService.captureClientContext(record);
+    StreamMerger.apply(record);
     RequestRecord stored = record.copy();
     RequestBodies bodies = new RequestBodies(record, stored, requestImages);
     // SQLite interprets a BLOB cast to TEXT using the database's encoding.

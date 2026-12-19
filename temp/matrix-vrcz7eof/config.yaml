@@ -1,0 +1,17 @@
+routing:
+  session-affinity: true
+  strategy: round-robin
+  retry:
+    max-retry-credentials: 1
+  force-model-prefix: true
+api-keys:
+  openai-compatibility:
+  - base-url: http://127.0.0.1:33841/v1
+    models:
+    - name: matrix-model
+      alias: alias-model
+    prefix: tenant
+    keys:
+    - api-key: key-one
+    - api-key: key-two
+    name: Pool

@@ -500,7 +500,7 @@ def run():
     tests = [codex_wire, codex_prelude, basic, headers, large, refresh, rejected, failover, continuity, terminal, passthrough, disconnect, idle]
     jar = Path(os.environ.get('PROXY_JAR', root/'target/java-llm-proxy-1.0.0.jar')).resolve()
     args = ['java', '-jar', str(jar), '--server.address=127.0.0.1',
-            f'--server.port={port}', f'--proxy.data-dir={data}',
+            f'--server.port={port}', '--proxy.store.keep-stream=true', f'--proxy.data-dir={data}',
             f'--proxy.config={data}/config.yaml', f'--proxy.auth-dir={auth}', '--proxy.management-token=ws-admin',
             '--proxy.api-key=ws-client', '--proxy.websocket.idle-timeout-seconds=2', '--proxy.outbound-proxy=direct',
             f'--proxy.oauth.codex.token-url={upstream}/token', f'--proxy.oauth.codex.api-base-url={upstream}/main']

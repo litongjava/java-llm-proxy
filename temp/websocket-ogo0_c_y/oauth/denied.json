@@ -1,0 +1,1 @@
+{"access_token":"fake-renewed","models":["denied"],"refresh_token":"fake-refresh","account_id":"account-denied","expired":"2026-12-30T19:52:34.774566516Z","base_url":"http://127.0.0.1:34327/denied","last_refresh":"2026-12-19T06:05:55.774574260Z","type":"codex","priority":0,"expires_in":999999}

@@ -66,7 +66,7 @@ def run():
     try:
         with (data / 'server.log').open('wb') as log:
             process = subprocess.Popen(['java', '-jar', str(root / 'target/java-llm-proxy-1.0.0.jar'),
-                f'--server.port={port}', f'--proxy.data-dir={data}', f'--proxy.config={data}/config.yaml',
+                f'--server.port={port}', '--proxy.store.keep-stream=true', f'--proxy.data-dir={data}', f'--proxy.config={data}/config.yaml',
                 f'--proxy.auth-dir={auth}', f'--proxy.logs-dir={data}/logs',
                 '--proxy.management-token=test-admin', '--proxy.api-key=test-client'],
                 stdout=log, stderr=log, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

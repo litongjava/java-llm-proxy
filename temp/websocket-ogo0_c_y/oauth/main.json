@@ -1,0 +1,1 @@
+{"type": "codex", "access_token": "fake-main", "account_id": "account-main", "models": ["normal", "limited", "error", "failed", "drop", "gpt-6.3-astra", "pool429", "pool503", "retry-event", "partial", "pinned"], "refresh_token": "fake-refresh", "priority": 1, "base_url": "http://127.0.0.1:34327/main"}

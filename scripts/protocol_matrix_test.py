@@ -96,7 +96,7 @@ def run():
             return response.read().decode(), response.headers
     with (data/'server.log').open('wb') as log:
         process = subprocess.Popen(['java', '-jar', str(root/'target/java-llm-proxy-1.0.0.jar'), f'--server.port={port}',
-            '--server.address=127.0.0.1', f'--proxy.data-dir={data}', f'--proxy.auth-dir={data}/auth',
+            '--server.address=127.0.0.1', '--proxy.store.keep-stream=true', f'--proxy.data-dir={data}', f'--proxy.auth-dir={data}/auth',
             f'--proxy.config={data}/config.yaml', '--proxy.management-token=matrix-admin', '--proxy.api-key=matrix-client'],
             cwd=data, stdout=log, stderr=log, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:

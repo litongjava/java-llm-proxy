@@ -95,6 +95,32 @@ public class RequestRecord implements Cloneable {
     return bufferedResponses == null ? Map.of() : bufferedResponses;
   }
 
+  /** Puts {@code text} in the place of a captured response body. */
+  public void replaceResponse(String field, String text) {
+    if (files != null) {
+      FileChannel file = files.remove(field);
+      // Both bodies may share one file.
+      if (file != null && !files.containsValue(file)) {
+        try { file.close(); } catch (java.io.IOException ignored) { }
+      }
+    }
+    if (bufferedResponses != null) {
+      if (released == null) released = new java.util.ArrayList<>();
+      var bytes = bufferedResponses.remove(field);
+      if (bytes != null) released.add(bytes);
+    }
+    if (field.equals("responseBody")) responseBody = text;
+    else upstreamResponseBody = text;
+  }
+
+  // Replaced buffers still go back to their pool when the request ends.
+  @lombok.Getter(lombok.AccessLevel.NONE) @lombok.Setter(lombok.AccessLevel.NONE)
+  private transient java.util.List<FastByteArrayOutputStream> released;
+
+  public java.util.List<FastByteArrayOutputStream> replacedResponses() {
+    return released == null ? java.util.List.of() : released;
+  }
+
   /** Shallow copy for persistence; body strings and headers are never edited in place. */
   public RequestRecord copy() {
     try {

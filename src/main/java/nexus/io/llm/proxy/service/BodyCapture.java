@@ -63,6 +63,9 @@ final class BodyCapture extends OutputStream {
   }
 
   static void release(RequestRecord record) {
+    for (var bytes : record.replacedResponses()) {
+      if (bytes instanceof CaptureBuffer buffer) buffer.reset();
+    }
     var responses = record.bufferedResponses();
     if (responses.isEmpty()) return;
     for (var bytes : responses.values()) {

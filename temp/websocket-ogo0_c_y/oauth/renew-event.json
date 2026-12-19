@@ -1,0 +1,1 @@
+{"access_token":"fake-renewed","models":["refresh-event"],"refresh_token":"fake-refresh","account_id":"account-renew-event","expired":"2026-12-30T19:52:34.711338985Z","base_url":"http://127.0.0.1:34327/renew-event","last_refresh":"2026-12-19T06:05:55.711347782Z","type":"codex","priority":0,"expires_in":999999}
